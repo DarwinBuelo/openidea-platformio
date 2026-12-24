@@ -8,7 +8,7 @@ An OpenIDEA plugin that brings [PlatformIO Core](https://platformio.org) into th
 - **Install Python 3** — Homebrew on macOS, apt/dnf/pacman on Linux.
 - **Install PlatformIO Core** — downloads the official installer into `~/.platformio`; reuses an existing install if present.
 - **Show / Upgrade Core Version** — runs `pio --version` / `pio upgrade`.
-- Runs Core through the system `python3` (on `PATH`), so only the `process:python3` and `process:sh` grants are needed — no path prompt.
+- Runs Core through the system `python3` (on `PATH`), and uses the OS default shell (`sh` on Linux/macOS, `cmd.exe` on Windows).
 
 ### Daily project loop
 - **Build**, **Upload**, **Clean**, **Test**, **Check** — run in keyed terminals against the approved `pio` binary, one reusable tab per operation.
@@ -29,7 +29,8 @@ An OpenIDEA plugin that brings [PlatformIO Core](https://platformio.org) into th
 ### Project management
 - **Set Port** — pick a serial port from `pio device list` (or `auto`), stored per project.
 - **New Project** — scaffold a project from a board + framework with sample code.
-- **Terminal** — open a shell with `pio` on `PATH`.
+- **Terminal** — open a shell with `pio` on `PATH`; the tool window's shell selector offers `cmd.exe`/`sh` plus detected Windows shells.
+- **Shell selection** — persisted globally; unavailable choices fall back to the OS default.
 
 ## Requirements
 
@@ -53,9 +54,9 @@ openidea-plugin link             # load this folder in the IDE (Settings › Plu
 
 1. If Python 3 is missing, run **PlatformIO: Install Python 3** first (Homebrew on macOS, apt/dnf/pacman on Linux).
 2. Run **PlatformIO: Install PlatformIO Core**, which downloads the official installer into `~/.platformio`.
-3. Approve `process:python3` (and `process:sh`) in Settings › Plugins if prompted.
+3. Approve `process:python3` and the default shell grant (`process:sh` on Linux/macOS, `process:cmd.exe` on Windows) in Settings › Plugins if prompted.
 
-The plugin runs Core through the system `python3` (on `PATH`), so only those two grants are needed.
+The plugin runs Core through the system `python3` (on `PATH`) and does not require PowerShell, Bash, MSYS2, or Cygwin.
 
 ## Usage
 
@@ -73,7 +74,10 @@ The plugin requests these capabilities (approved on install):
 |---|---|
 | `project.read` / `project.write` | Read/write project files (`platformio.ini`, index files) |
 | `process:python3` | Run Core through the system Python |
-| `process:sh` | Shell helpers (port detection, install) |
+| `process:sh` | Default shell on Linux/macOS (shell helpers, terminal) |
+| `process:cmd.exe` | Default shell on Windows (shell helpers, terminal) |
+| `process:powershell.exe` / `process:pwsh.exe` | Windows PowerShell / PowerShell 7 terminal choices when selected |
+| `process:bash.exe` | Detected MSYS2 / Cygwin terminal choices when selected |
 | `fs.read:~/.platformio` | Detect an existing Core install |
 | `storage` | Persist active env, port, command history per project |
 

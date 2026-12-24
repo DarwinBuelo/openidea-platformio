@@ -1,6 +1,6 @@
 id = "darwin.platformio"
 name = "PlatformIO"
-version = "0.1.0"
+version = "0.1.1"
 description = "Brings PlatformIO Core into OpenIDEA: build, upload, monitor, and manage boards and libraries for embedded projects without leaving the IDE or using VS Code"
 authors = ["Darwin Buelo"]
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
@@ -19,9 +19,17 @@ required = [
   "project.write",
   "process:python3",
   "process:sh",
+  "process:cmd.exe",
+  "process:powershell.exe",
+  "process:pwsh.exe",
+  "process:bash.exe",
   "fs.read:~/.platformio",
   "storage",
 ]
+
+[contributes.settings]
+title = "PlatformIO"
+schema = "settings.schema.json"
 
 [[contributes.views]]
 id = "platformio"
