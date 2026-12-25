@@ -1,0 +1,19 @@
+{
+  "properties": {
+    "shell": {
+      "type": "string",
+      "title": "Terminal shell",
+      "description": "Shell used for PlatformIO terminals. \"auto\" uses the OS default; an unavailable selection falls back to it.",
+      "enum": [
+        "auto",
+        "sh",
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "msys2",
+        "cygwin"
+      ],
+      "default": "auto"
+    }
+  }
+}
