@@ -8,10 +8,10 @@ An OpenIDEA plugin that brings [PlatformIO Core](https://platformio.org) into th
 - **Install Python 3** — Homebrew on macOS, apt/dnf/pacman on Linux.
 - **Install PlatformIO Core** — downloads the official installer into `~/.platformio`; reuses an existing install if present.
 - **Show / Upgrade Core Version** — runs `pio --version` / `pio upgrade`.
-- Runs Core through the system `python3` (on `PATH`), and uses the OS default shell (`sh` on Linux/macOS, `cmd.exe` on Windows).
+- Runs Core through the system `python3` (on `PATH`). On Linux/macOS it uses `sh`; on Windows it automatically selects the first installed executable in priority order: MSYS2 Bash, PowerShell 7 (`pwsh`), Windows PowerShell 5.1 (`powershell.exe`), then CMD (`cmd.exe`).
 
 ### Daily project loop
-- **Build**, **Upload**, **Clean**, **Test**, **Check** — run in keyed terminals against the approved `pio` binary, one reusable tab per operation.
+- **Build**, **Upload**, **Clean**, **Test**, **Check** - execute immediately in keyed terminals against the approved `pio` binary, using the shell's non-interactive command invocation.
 - **Upload and Monitor** — uploads, then opens the serial monitor if the upload succeeds.
 - **Monitor** — interactive serial monitor in its own terminal tab.
 - **Full Clean**, **Run Target…**, **Run any `pio` command** — for everything Core can do.
@@ -19,7 +19,7 @@ An OpenIDEA plugin that brings [PlatformIO Core](https://platformio.org) into th
 
 ### Boards & libraries
 - **Add Board** — append an environment to `platformio.ini` via `pio project init -b <board>` (searchable browser over `pio boards`).
-- **Detect Board** — uses esptool to identify the connected chip.
+- **Detect Board** - matches connected USB devices against installed board definitions' USB IDs, suggests candidates, and asks before adding or activating an environment; when detection is inconclusive, offers configured boards from `platformio.ini` plus a separate Browse all boards option.
 - **Add Library** — search and install libraries via `pio lib search` / `pio lib install`.
 - **Remove Environment** — delete an `[env:…]` section.
 
@@ -29,8 +29,8 @@ An OpenIDEA plugin that brings [PlatformIO Core](https://platformio.org) into th
 ### Project management
 - **Set Port** — pick a serial port from `pio device list` (or `auto`), stored per project.
 - **New Project** — scaffold a project from a board + framework with sample code.
-- **Terminal** — open a shell with `pio` on `PATH`; the tool window's shell selector offers `cmd.exe`/`sh` plus detected Windows shells.
-- **Shell selection** — persisted globally; unavailable choices fall back to the OS default.
+- **Terminal** - open a shell with `pio` on `PATH`; the tool window's shell selector offers `sh` on Linux/macOS and the detected Windows shells (`MSYS2`, `pwsh`, `powershell`, `cmd.exe`, `Cygwin`).
+- **Shell selection** - automatic by default using the Windows priority above; an explicit choice is persisted globally and unavailable choices fall back to the next automatic choice.
 
 ## Requirements
 

@@ -132,11 +132,13 @@ impl Shell {
     }
 
     /// Arguments for running one non-interactive shell command.
+    /// Automated commands must not depend on shell startup/profile files.
     pub fn command_args(self, command: &str) -> Vec<String> {
         match self {
-            Self::Sh | Self::Msys2 | Self::Cygwin => {
-                vec!["-c".to_string(), command.to_string()]
-            }
+            Self::Sh => vec!["-c".to_string(), command.to_string()],
+            // Non-login, non-interactive: do not read profile/startup files that
+            // could change the working directory.
+            Self::Msys2 | Self::Cygwin => vec!["-c".to_string(), command.to_string()],
             Self::Cmd => vec![
                 "/Q".to_string(),
                 "/D".to_string(),
@@ -149,6 +151,15 @@ impl Shell {
                 "-Command".to_string(),
                 command.to_string(),
             ],
+        }
+    }
+
+    /// Quotes one argument for this shell (used for explicit project paths).
+    pub fn quote_arg(self, value: &str) -> String {
+        match self {
+            Self::Sh | Self::Msys2 | Self::Cygwin => posix_quote(value),
+            Self::Cmd => format!("\"{}\"", value.replace('"', "\"\"")),
+            Self::PowerShell | Self::Pwsh => format!("'{}'", value.replace('\'', "''")),
         }
     }
 
@@ -185,6 +196,83 @@ impl Shell {
                     self.path_prefix(platform)
                 ),
             ],
+        }
+    }
+
+    /// Non-interactive arguments that execute the discovered shell path even
+    /// when the host's approved `bash.exe` grant points at another bash on PATH.
+    pub fn command_args_with_executable(self, executable: Option<&str>, command: &str) -> Vec<String> {
+        match (self, executable) {
+            (Self::Msys2 | Self::Cygwin, Some(path)) => {
+                let exe = posix_quote(&path.replace('\\', "/"));
+                vec![
+                    "-c".to_string(),
+                    format!("exec {} -c \"$1\"", exe),
+                    "platformio".to_string(),
+                    command.to_string(),
+                ]
+            }
+            _ => self.command_args(command),
+        }
+    }
+
+    /// Arguments for a finite automated command that print a completion status,
+    /// keep the terminal alive for `delay_seconds`, then exit with the original
+    /// command's exit code.
+    pub fn finite_command_args(
+        self,
+        executable: Option<&str>,
+        command: &str,
+        command_name: &str,
+        delay_seconds: u32,
+    ) -> Vec<String> {
+        let wrapped = self.completion_delayed_command(command, command_name, delay_seconds);
+        match self {
+            Self::Cmd => vec![
+                "/Q".to_string(),
+                "/D".to_string(),
+                "/V:ON".to_string(),
+                "/C".to_string(),
+                wrapped,
+            ],
+            _ => self.command_args_with_executable(executable, &wrapped),
+        }
+    }
+
+    fn completion_delayed_command(
+        self,
+        command: &str,
+        command_name: &str,
+        delay_seconds: u32,
+    ) -> String {
+        match self {
+            Self::Cmd => cmd_completion_command(command, command_name, delay_seconds),
+            Self::PowerShell | Self::Pwsh => {
+                powershell_completion_command(command, command_name, delay_seconds)
+            }
+            Self::Sh | Self::Msys2 | Self::Cygwin => {
+                posix_completion_command(command, command_name, delay_seconds)
+            }
+        }
+    }
+
+    /// Interactive arguments for a discovered bash executable, so an MSYS2
+    /// launch cannot accidentally hand off to Git Bash or Cygwin via PATH.
+    pub fn interactive_args_with_executable(
+        self,
+        platform: Platform,
+        executable: Option<&str>,
+    ) -> Vec<String> {
+        match (self, executable) {
+            (Self::Msys2 | Self::Cygwin, Some(path)) => vec![
+                "-c".to_string(),
+                format!(
+                    "export PATH=\"{}:$PATH\"; exec {} --login -i",
+                    self.path_prefix(platform),
+                    posix_quote(&path.replace('\\', "/"))
+                ),
+            ],
+            _ => self.interactive_args(platform),
         }
     }
 
@@ -236,12 +324,14 @@ impl Shell {
     }
 }
 
-/// Alternate Windows shells that can be discovered for a future picker.
+/// Windows shells that can be discovered from absolute executable paths.
 ///
 /// Detection is intentionally separate from [`Shell::default_for`]; finding
-/// these shells never changes the OS default.
+/// these shells never changes the hard fallback. Automatic selection uses
+/// [`automatic_shell`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DetectedShellKind {
+    Cmd,
     PowerShell,
     Pwsh,
     Msys2,
@@ -250,11 +340,18 @@ pub enum DetectedShellKind {
 
 #[allow(dead_code)]
 impl DetectedShellKind {
-    /// Stable display order for the future shell picker.
-    pub const WINDOWS: [Self; 4] = [Self::PowerShell, Self::Pwsh, Self::Msys2, Self::Cygwin];
+    /// Stable detection output order (automatic priority, then optional shells).
+    pub const WINDOWS: [Self; 5] = [
+        Self::Msys2,
+        Self::Pwsh,
+        Self::PowerShell,
+        Self::Cmd,
+        Self::Cygwin,
+    ];
 
     pub fn id(self) -> &'static str {
         match self {
+            Self::Cmd => "cmd.exe",
             Self::PowerShell => "powershell",
             Self::Pwsh => "pwsh",
             Self::Msys2 => "msys2",
@@ -264,6 +361,7 @@ impl DetectedShellKind {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Cmd => "cmd.exe",
             Self::PowerShell => "Windows PowerShell",
             Self::Pwsh => "PowerShell 7 (pwsh)",
             Self::Msys2 => "MSYS2",
@@ -273,6 +371,7 @@ impl DetectedShellKind {
 
     pub fn executable(self) -> &'static str {
         match self {
+            Self::Cmd => "cmd.exe",
             Self::PowerShell => "powershell.exe",
             Self::Pwsh => "pwsh.exe",
             Self::Msys2 | Self::Cygwin => "bash.exe",
@@ -281,6 +380,7 @@ impl DetectedShellKind {
 
     pub fn shell(self) -> Shell {
         match self {
+            Self::Cmd => Shell::Cmd,
             Self::PowerShell => Shell::PowerShell,
             Self::Pwsh => Shell::Pwsh,
             Self::Msys2 => Shell::Msys2,
@@ -298,6 +398,7 @@ pub struct DetectedShell {
 
 /// Windows executables searched on PATH by the discovery probe.
 const WINDOWS_SHELL_COMMANDS: &[&str] = &[
+    "cmd.exe",
     "powershell.exe",
     "pwsh.exe",
     "bash.exe",
@@ -309,6 +410,7 @@ const WINDOWS_SHELL_COMMANDS: &[&str] = &[
 /// These use only environment variables and paths that do not require quoting
 /// when passed through `cmd.exe`.
 const WINDOWS_SHELL_PATHS: &[&str] = &[
+    r"%SystemRoot%\System32\cmd.exe",
     r"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe",
     r"%SystemDrive%\msys64\usr\bin\bash.exe",
     r"%SystemDrive%\msys32\usr\bin\bash.exe",
@@ -334,6 +436,7 @@ fn classify_windows_shell_path(path: &str) -> Option<DetectedShellKind> {
     let normalized = path.trim().replace('/', "\\").to_ascii_lowercase();
     let file = normalized.rsplit('\\').next()?;
     match file {
+        "cmd.exe" => Some(DetectedShellKind::Cmd),
         "powershell.exe" => Some(DetectedShellKind::PowerShell),
         "pwsh.exe" => Some(DetectedShellKind::Pwsh),
         "bash.exe" | "sh.exe" | "pacman.exe" | "cygpath.exe" => {
@@ -372,7 +475,10 @@ where
         .filter(|p| !p.is_empty())
         .collect();
     let mut found = Vec::new();
-    for kind in DetectedShellKind::WINDOWS {
+    for kind in windows_shell_priority()
+        .into_iter()
+        .chain([DetectedShellKind::Cygwin])
+    {
         if let Some(path) = paths
             .iter()
             .find(|path| classify_windows_shell_path(path) == Some(kind))
@@ -394,26 +500,64 @@ pub fn parse_shell_probe_output(platform: Platform, stdout: &str) -> Vec<Detecte
     detect_windows_shells_from_paths(stdout.lines())
 }
 
-/// Shell choices for the picker: the guaranteed default first, followed by
-/// detected Windows alternatives. Unix keeps its existing supported choice.
+/// The single Windows automatic shell selection order, highest priority first:
+/// 1. MSYS2 Bash (`msys2`)
+/// 2. PowerShell 7 (`pwsh`)
+/// 3. Windows PowerShell 5.1 (`powershell.exe`)
+/// 4. CMD (`cmd.exe`)
+///
+/// Git Bash and Cygwin are intentionally absent: they must never be chosen as
+/// MSYS2 Bash. Unix (Linux/macOS) selects `sh` automatically instead.
+pub fn windows_shell_priority() -> [DetectedShellKind; 4] {
+    [
+        DetectedShellKind::Msys2,
+        DetectedShellKind::Pwsh,
+        DetectedShellKind::PowerShell,
+        DetectedShellKind::Cmd,
+    ]
+}
+
+/// Chooses the first installed Windows shell in [`windows_shell_priority`]
+/// order. Only shells discovered from actual executable paths win before the
+/// built-in CMD fallback; Unix always keeps `sh`.
+pub fn automatic_shell(platform: Platform, detected: &[DetectedShell]) -> Shell {
+    match platform {
+        Platform::Unix => Shell::Sh,
+        Platform::Windows => {
+            for kind in windows_shell_priority() {
+                if detected.iter().any(|entry| entry.kind == kind) {
+                    return kind.shell();
+                }
+            }
+            Shell::Cmd
+        }
+    }
+}
+
+/// Shell choices for the picker, ordered by automatic selection priority on
+/// Windows. Unix keeps its existing supported choice.
 pub fn available_shells(platform: Platform, detected: &[DetectedShell]) -> Vec<Shell> {
     match platform {
         Platform::Unix => vec![Shell::Sh],
         Platform::Windows => {
-            let mut shells = vec![Shell::Cmd];
-            for detected in detected {
-                let shell = detected.kind.shell();
-                if !shells.contains(&shell) {
+            let mut shells = Vec::new();
+            for kind in windows_shell_priority() {
+                let shell = kind.shell();
+                if shell == Shell::Cmd || detected.iter().any(|entry| entry.kind == kind) {
                     shells.push(shell);
                 }
+            }
+            if detected.iter().any(|entry| entry.kind == DetectedShellKind::Cygwin) {
+                shells.push(Shell::Cygwin);
             }
             shells
         }
     }
 }
 
-/// Resolves a persisted shell choice against the currently available options,
-/// falling back to the OS default when it is unknown or no longer installed.
+/// Resolves a persisted shell choice against the currently available options.
+/// With no explicit choice (or an unavailable one), automatic selection picks
+/// the first installed shell by the documented Windows priority.
 pub fn resolve_shell(
     platform: Platform,
     detected: &[DetectedShell],
@@ -423,7 +567,53 @@ pub fn resolve_shell(
     selected
         .and_then(Shell::from_id)
         .filter(|shell| available.contains(shell))
-        .unwrap_or_else(|| platform.default_shell())
+        .unwrap_or_else(|| automatic_shell(platform, detected))
+}
+
+/// Resolved shell together with the absolute executable path discovered for it.
+pub fn resolve_shell_with_path(
+    platform: Platform,
+    detected: &[DetectedShell],
+    selected: Option<&str>,
+) -> (Shell, Option<String>) {
+    let shell = resolve_shell(platform, detected, selected);
+    let path = detected
+        .iter()
+        .find(|entry| entry.kind.shell() == shell)
+        .map(|entry| entry.path.clone());
+    (shell, path)
+}
+
+fn posix_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn posix_completion_command(command: &str, command_name: &str, delay_seconds: u32) -> String {
+    let name = posix_quote(command_name);
+    format!(
+        "{command}\npio_exit=$?\nif [ \"$pio_exit\" -eq 0 ]; then\n  printf '\\n[PlatformIO] %s: success (exit code %s). Terminal will close in {delay_seconds} seconds.\\n' {name} \"$pio_exit\"\nelse\n  printf '\\n[PlatformIO] %s: failure (exit code %s). Terminal will close in {delay_seconds} seconds.\\n' {name} \"$pio_exit\"\nfi\nsleep {delay_seconds}\nexit \"$pio_exit\""
+    )
+}
+
+fn powershell_completion_command(command: &str, command_name: &str, delay_seconds: u32) -> String {
+    let name = command_name
+        .replace('`', "``")
+        .replace('"', "`\"")
+        .replace('$', "`$");
+    format!(
+        "{command}; $pioExit = $LASTEXITCODE; if ($null -eq $pioExit) {{ $pioExit = 0 }}; $pioStatus = 'failure'; if ($pioExit -eq 0) {{ $pioStatus = 'success' }}; Write-Host \"[PlatformIO] {name}: $pioStatus (exit code $pioExit). Terminal will close in {delay_seconds} seconds.\"; Start-Sleep -Seconds {delay_seconds}; exit $pioExit"
+    )
+}
+
+fn cmd_completion_command(command: &str, command_name: &str, delay_seconds: u32) -> String {
+    let name: String = command_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | ':' | '_' | '-'))
+        .collect();
+    let ping_count = delay_seconds.saturating_add(1);
+    format!(
+        "{command} & set PIO_EXIT=!ERRORLEVEL!& if not errorlevel 1 (echo [PlatformIO] {name}: success, exit code !PIO_EXIT!. Terminal will close in {delay_seconds} seconds.) else (echo [PlatformIO] {name}: failure, exit code !PIO_EXIT!. Terminal will close in {delay_seconds} seconds.) & timeout /T {delay_seconds} /NOBREAK >nul 2>nul || ping -n {ping_count} 127.0.0.1 >nul & exit /B !PIO_EXIT!"
+    )
 }
 
 /// Candidate executable paths relative to the PlatformIO Core directory.
@@ -750,28 +940,33 @@ mod tests {
     }
 
     #[test]
-    fn windows_shell_detection_finds_all_supported_shells_in_order() {
+    fn windows_shell_detection_finds_supported_shells_in_priority_order() {
         let output = "\
             C:\\Program Files\\Git\\usr\\bin\\bash.exe\r\n\
             C:\\msys64\\usr\\bin\\bash.exe\r\n\
             C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\r\n\
             C:\\Users\\harvey\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe\r\n\
             C:\\cygwin64\\bin\\bash.exe\r\n\
+            C:\\Windows\\System32\\cmd.exe\r\n\
             C:\\Users\\harvey\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe\r\n";
         assert_eq!(
             parse_shell_probe_output(Platform::Windows, output),
             vec![
                 DetectedShell {
-                    kind: DetectedShellKind::PowerShell,
-                    path: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+                    kind: DetectedShellKind::Msys2,
+                    path: r"C:\msys64\usr\bin\bash.exe".to_string(),
                 },
                 DetectedShell {
                     kind: DetectedShellKind::Pwsh,
                     path: r"C:\Users\harvey\AppData\Local\Microsoft\WindowsApps\pwsh.exe".to_string(),
                 },
                 DetectedShell {
-                    kind: DetectedShellKind::Msys2,
-                    path: r"C:\msys64\usr\bin\bash.exe".to_string(),
+                    kind: DetectedShellKind::PowerShell,
+                    path: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+                },
+                DetectedShell {
+                    kind: DetectedShellKind::Cmd,
+                    path: r"C:\Windows\System32\cmd.exe".to_string(),
                 },
                 DetectedShell {
                     kind: DetectedShellKind::Cygwin,
@@ -815,8 +1010,8 @@ mod tests {
         assert_eq!(
             found.iter().map(|s| s.kind).collect::<Vec<_>>(),
             vec![
-                DetectedShellKind::PowerShell,
                 DetectedShellKind::Msys2,
+                DetectedShellKind::PowerShell,
                 DetectedShellKind::Cygwin,
             ]
         );
@@ -828,11 +1023,13 @@ mod tests {
     fn windows_shell_probe_checks_path_and_standard_locations() {
         let command = windows_shell_probe_command();
         for expected in [
+            "where cmd.exe",
             "where powershell.exe",
             "where pwsh.exe",
             "where bash.exe",
             "where cygpath.exe",
             "where pacman.exe",
+            r#"%SystemRoot%\System32\cmd.exe"#,
             r#"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"#,
             r#"%SystemDrive%\msys64\usr\bin\bash.exe"#,
             r#"%SystemDrive%\cygwin64\bin\bash.exe"#,
@@ -843,10 +1040,12 @@ mod tests {
 
     #[test]
     fn detected_shell_metadata_is_stable() {
+        assert_eq!(DetectedShellKind::Cmd.id(), "cmd.exe");
         assert_eq!(DetectedShellKind::PowerShell.id(), "powershell");
         assert_eq!(DetectedShellKind::Pwsh.id(), "pwsh");
         assert_eq!(DetectedShellKind::Msys2.id(), "msys2");
         assert_eq!(DetectedShellKind::Cygwin.id(), "cygwin");
+        assert_eq!(DetectedShellKind::Cmd.executable(), "cmd.exe");
         assert_eq!(DetectedShellKind::PowerShell.executable(), "powershell.exe");
         assert_eq!(DetectedShellKind::Pwsh.executable(), "pwsh.exe");
         assert_eq!(DetectedShellKind::Msys2.executable(), "bash.exe");
@@ -899,16 +1098,89 @@ mod tests {
         assert_eq!(
             available_shells(Platform::Windows, &detected),
             vec![
-                Shell::Cmd,
-                Shell::PowerShell,
-                Shell::Pwsh,
                 Shell::Msys2,
+                Shell::Pwsh,
+                Shell::PowerShell,
+                Shell::Cmd,
                 Shell::Cygwin,
             ]
         );
         assert_eq!(
             available_shells(Platform::Windows, &[]),
             vec![Shell::Cmd]
+        );
+    }
+
+    #[test]
+    fn automatic_windows_shell_uses_priority_order() {
+        let entry = |kind, path: &str| DetectedShell {
+            kind,
+            path: path.to_string(),
+        };
+        let all = vec![
+            entry(DetectedShellKind::Cmd, r"C:\Windows\System32\cmd.exe"),
+            entry(DetectedShellKind::PowerShell, r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            entry(DetectedShellKind::Pwsh, r"C:\Program Files\PowerShell\7\pwsh.exe"),
+            entry(DetectedShellKind::Msys2, r"C:\msys64\usr\bin\bash.exe"),
+        ];
+        assert_eq!(automatic_shell(Platform::Windows, &all), Shell::Msys2);
+
+        let no_msys: Vec<_> = all
+            .iter()
+            .filter(|s| s.kind != DetectedShellKind::Msys2)
+            .cloned()
+            .collect();
+        assert_eq!(automatic_shell(Platform::Windows, &no_msys), Shell::Pwsh);
+
+        let only_legacy_ps = vec![
+            entry(DetectedShellKind::Cmd, r"C:\Windows\System32\cmd.exe"),
+            entry(DetectedShellKind::PowerShell, r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+        ];
+        assert_eq!(
+            automatic_shell(Platform::Windows, &only_legacy_ps),
+            Shell::PowerShell
+        );
+        assert_eq!(automatic_shell(Platform::Windows, &[]), Shell::Cmd);
+        assert_eq!(automatic_shell(Platform::Unix, &all), Shell::Sh);
+    }
+
+    #[test]
+    fn automatic_selection_ignores_git_bash_and_cygwin_for_msys2() {
+        let detected = detect_windows_shells_from_paths([
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\cygwin64\bin\bash.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ]);
+        assert_eq!(automatic_shell(Platform::Windows, &detected), Shell::Cmd);
+        assert!(!detected.iter().any(|s| s.kind == DetectedShellKind::Msys2));
+
+        let with_ps = detect_windows_shells_from_paths([
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\cygwin64\bin\bash.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        ]);
+        assert_eq!(
+            automatic_shell(Platform::Windows, &with_ps),
+            Shell::PowerShell
+        );
+    }
+
+    #[test]
+    fn resolve_shell_with_path_returns_discovered_executable() {
+        let detected = vec![DetectedShell {
+            kind: DetectedShellKind::Msys2,
+            path: r"C:\msys64\usr\bin\bash.exe".into(),
+        }];
+        assert_eq!(
+            resolve_shell_with_path(Platform::Windows, &detected, None),
+            (
+                Shell::Msys2,
+                Some(r"C:\msys64\usr\bin\bash.exe".to_string())
+            )
+        );
+        assert_eq!(
+            resolve_shell_with_path(Platform::Unix, &detected, None),
+            (Shell::Sh, None)
         );
     }
 
@@ -937,15 +1209,15 @@ mod tests {
         );
         assert_eq!(
             resolve_shell(Platform::Windows, &detected, Some("msys2")),
-            Shell::Cmd
+            Shell::Pwsh
         );
         assert_eq!(
             resolve_shell(Platform::Windows, &detected, Some("not-a-shell")),
-            Shell::Cmd
+            Shell::Pwsh
         );
         assert_eq!(
             resolve_shell(Platform::Windows, &detected, None),
-            Shell::Cmd
+            Shell::Pwsh
         );
         assert_eq!(
             resolve_shell(Platform::Unix, &detected, Some("pwsh")),
@@ -978,5 +1250,125 @@ mod tests {
             vec!["-c".to_string(), "echo ok".to_string()]
         );
         assert_eq!(Shell::Cygwin.program(), "bash.exe");
+
+        let msys_path = Shell::Msys2.interactive_args_with_executable(
+            Platform::Windows,
+            Some(r"C:\msys64\usr\bin\bash.exe"),
+        );
+        assert_eq!(msys_path[0], "-c");
+        assert!(msys_path[1].contains("--login -i"));
+        assert!(msys_path[1].contains(r"C:/msys64/usr/bin/bash.exe"));
+        assert!(!msys_path[1].contains(r"C:\msys64"));
+
+        let args = Shell::Msys2.command_args_with_executable(
+            Some(r"C:\msys64\usr\bin\bash.exe"),
+            "pio run",
+        );
+        assert_eq!(args[0], "-c");
+        assert!(args[1].contains("exec 'C:/msys64/usr/bin/bash.exe' -c \"$1\""));
+        assert!(!args[1].contains("--login"));
+        assert_eq!(args[2], "platformio");
+        assert_eq!(args[3], "pio run");
+        assert_eq!(
+            Shell::Msys2.command_args_with_executable(None, "pio run"),
+            Shell::Msys2.command_args("pio run")
+        );
+    }
+
+    #[test]
+    fn automated_powershell_disables_profile_but_interactive_keeps_it() {
+        for shell in [Shell::PowerShell, Shell::Pwsh] {
+            let automated = shell.command_args("pio run");
+            assert!(automated.iter().any(|arg| arg == "-NoProfile"));
+            let interactive = shell.interactive_args(Platform::Windows);
+            assert!(!interactive.iter().any(|arg| arg == "-NoProfile"));
+        }
+        for shell in [Shell::Sh, Shell::Msys2, Shell::Cygwin] {
+            assert!(!shell.command_args("pio run").iter().any(|arg| arg == "--login"));
+        }
+    }
+
+    #[test]
+    fn finite_commands_keep_terminal_open_after_completion() {
+        for shell in [Shell::Sh, Shell::Msys2, Shell::Cygwin] {
+            let args = shell.finite_command_args(None, "pio run", "Build", 10);
+            let script = args.last().unwrap();
+            assert!(script.starts_with("pio run\n"), "{script}");
+            assert!(script.contains("pio_exit=$?"), "{script}");
+            assert!(script.contains("success"), "{script}");
+            assert!(script.contains("failure"), "{script}");
+            assert!(script.contains("exit code"), "{script}");
+            assert!(script.contains("Terminal will close in 10 seconds"), "{script}");
+            assert!(script.contains("sleep 10"), "{script}");
+            assert!(script.contains("exit \"$pio_exit\""), "{script}");
+            let completed = script.find("pio_exit=$?").unwrap();
+            let message = script.find("Terminal will close").unwrap();
+            let sleep = script.find("sleep 10").unwrap();
+            let exit = script.rfind("exit \"$pio_exit\"").unwrap();
+            assert!(completed < message && message < sleep && sleep < exit, "{script}");
+        }
+
+        for shell in [Shell::PowerShell, Shell::Pwsh] {
+            let args = shell.finite_command_args(None, "& pio run", "Build", 10);
+            assert!(args.iter().any(|arg| arg == "-NoProfile"));
+            let script = args.last().unwrap();
+            assert!(script.starts_with("& pio run;"), "{script}");
+            assert!(script.contains("$LASTEXITCODE"), "{script}");
+            assert!(script.contains("Start-Sleep -Seconds 10"), "{script}");
+            assert!(script.contains("exit $pioExit"), "{script}");
+            assert!(script.contains("Write-Host \"[PlatformIO] Build:"), "{script}");
+            assert!(script.contains("'success'") && script.contains("'failure'"), "{script}");
+            let message = script.find("Write-Host").unwrap();
+            let sleep = script.find("Start-Sleep").unwrap();
+            let exit = script.rfind("exit $pioExit").unwrap();
+            assert!(message < sleep && sleep < exit, "{script}");
+        }
+
+        let args = Shell::Cmd.finite_command_args(None, "pio run", "Build", 10);
+        assert_eq!(&args[..4], &["/Q", "/D", "/V:ON", "/C"]);
+        let script = &args[4];
+        assert!(script.starts_with("pio run &"), "{script}");
+        assert!(script.contains("set PIO_EXIT=!ERRORLEVEL!&"), "{script}");
+        assert!(script.contains("if not errorlevel 1"), "{script}");
+        assert!(script.contains("timeout /T 10 /NOBREAK"), "{script}");
+        assert!(script.contains("ping -n 11 127.0.0.1"), "{script}");
+        assert!(script.contains("exit /B !PIO_EXIT!"), "{script}");
+        assert!(script.contains("[PlatformIO] Build: success, exit code !PIO_EXIT!."), "{script}");
+        assert!(script.contains("[PlatformIO] Build: failure, exit code !PIO_EXIT!."), "{script}");
+        assert!(!script.contains('"'), "cmd wrapper must not embed double quotes: {script}");
+    }
+
+    #[test]
+    fn finite_msys2_command_does_not_use_login_startup() {
+        let args = Shell::Msys2.finite_command_args(
+            Some(r"C:\msys64\usr\bin\bash.exe"),
+            "pio run",
+            "Build",
+            10,
+        );
+        assert_eq!(args[0], "-c");
+        assert!(!args[1].contains("--login"));
+        assert!(args.last().unwrap().contains("sleep 10"));
+    }
+
+    #[test]
+    fn shell_argument_quoting_preserves_project_paths() {
+        assert_eq!(
+            Shell::PowerShell.quote_arg(r"E:\Users\harvey\git\bt mon"),
+            r"'E:\Users\harvey\git\bt mon'"
+        );
+        assert_eq!(
+            Shell::Pwsh.quote_arg(r"E:\Users\harvey\git\bt-mon"),
+            r"'E:\Users\harvey\git\bt-mon'"
+        );
+        assert_eq!(
+            Shell::Cmd.quote_arg(r"E:\Users\harvey\git\bt mon"),
+            r#""E:\Users\harvey\git\bt mon""#
+        );
+        assert_eq!(
+            Shell::Sh.quote_arg("/home/user/my project"),
+            "'/home/user/my project'"
+        );
+        assert_eq!(Shell::Msys2.quote_arg("/c/Users/it's/project"), "'/c/Users/it'\\''s/project'");
     }
 }
