@@ -6,28 +6,78 @@ mod ini;
 mod shell;
 mod tools;
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
 use openidea_plugin::views::{Body, Button, View, ViewEvent, Viewport, Views};
 use openidea_plugin::{Error, Invocation, NotificationLevel, PickItem, Plugin, host, register_plugin};
 
 const VIEW: &str = "platformio";
 
+thread_local! {
+    /// Keys of keyed terminals this plugin currently has running. The host
+    /// reuses a live key without comparing the command, so a second command
+    /// must pick a fresh key rather than silently focusing the first one.
+    static LIVE_TERMINALS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+fn free_terminal_key(base: &str) -> String {
+    LIVE_TERMINALS.with(|live| {
+        let live = live.borrow();
+        if !live.contains(base) {
+            return base.to_string();
+        }
+        for n in 2u64.. {
+            let candidate = format!("{base}#{n}");
+            if !live.contains(&candidate) {
+                return candidate;
+            }
+        }
+        unreachable!("terminal key space exhausted")
+    })
+}
+
+fn reserve_terminal_key(key: &str) {
+    LIVE_TERMINALS.with(|live| {
+        live.borrow_mut().insert(key.to_string());
+    });
+}
+
+fn release_terminal_key(key: &str) {
+    LIVE_TERMINALS.with(|live| {
+        live.borrow_mut().remove(key);
+    });
+}
+
+fn is_plugin_terminal_key(key: &str) -> bool {
+    key == "pio"
+        || key.starts_with("pio:")
+        || key.starts_with("pio#")
+        || key == "pio-terminal"
+        || key.starts_with("pio-terminal:")
+        || key.starts_with("pio-terminal#")
+        || key == "pio-monitor"
+        || key.starts_with("pio-monitor:")
+        || key.starts_with("pio-monitor#")
+}
+
 /// Runs the plugin's own installed PlatformIO Core (in ~/.platformio) through
 /// the system python3, which is on PATH and needs no path prompt. The grant is
 /// on python3 only; Core itself is invoked by absolute path inside the shim.
-fn pio_args(root: &str, args: &[String]) -> Vec<String> {
-    let platform = shell::Platform::from_root(root);
-    let mut v = vec!["-c".to_string(), shell::python_shim(platform)];
+/// The shim probes both Unix and Windows virtualenv layouts, so it does not
+/// depend on guessing the host platform from the project path.
+fn pio_args(_root: &str, args: &[String]) -> Vec<String> {
+    let mut v = vec!["-c".to_string(), shell::python_shim_all()];
     v.extend(args.iter().cloned());
     v
 }
 
 /// Returns the first installed PlatformIO Core executable for the host
 /// platform, checking both `penv/bin` and `penv/Scripts`.
-fn existing_pio_path(root: &str) -> Option<String> {
-    let platform = shell::Platform::from_root(root);
-    shell::find_pio(shell::DEFAULT_CORE_DIR, platform, |path| {
-        host::fs::stat(path).is_ok()
-    })
+fn existing_pio_path(_root: &str) -> Option<String> {
+    shell::find_pio_any(shell::DEFAULT_CORE_DIR, |path| host::fs::stat(path).is_ok())
 }
 
 /// The installed Core executable, or the conventional platform default when
@@ -66,9 +116,40 @@ fn pio_terminal_key_for(platform: shell::Platform, selected: shell::Shell) -> St
     }
 }
 
-#[allow(dead_code)]
-fn pio_terminal_key(root: &str, selected: shell::Shell) -> String {
-    pio_terminal_key_for(shell::Platform::from_root(root), selected)
+/// Interactive Terminal tabs use a separate key namespace from automated
+/// tasks so opening Terminal while a task is holding cannot swallow the task.
+fn terminal_key_for(platform: shell::Platform, selected: shell::Shell) -> String {
+    if selected == platform.default_shell() {
+        "pio-terminal".to_string()
+    } else {
+        format!("pio-terminal:{}", selected.id())
+    }
+}
+
+/// Fits one key component into `max` characters, hashing long values so
+/// distinct names never collide after truncation.
+fn short_key_part(value: &str, max: usize) -> String {
+    if value.chars().count() <= max {
+        value.to_string()
+    } else {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        let prefix_len = max.saturating_sub(17);
+        let prefix: String = value.chars().take(prefix_len).collect();
+        format!("{prefix}#{:x}", hasher.finish())
+    }
+}
+
+/// Monitor sessions are keyed by environment and port so switching either
+/// starts a monitor for the new selection instead of focusing the old tab.
+fn monitor_terminal_key(root: &str, env: &str) -> String {
+    let env = if env.trim().is_empty() { "default" } else { env.trim() };
+    let port = stored_port(root).unwrap_or_else(|| "auto".to_string());
+    format!(
+        "pio-monitor:{}:{}",
+        short_key_part(env, 80),
+        short_key_part(&port, 32)
+    )
 }
 
 /// Opens a keyed terminal running a shell command directly. PlatformIO commands
@@ -104,21 +185,43 @@ fn open_shell_session(
     host::open_terminal_session(key, title, &command)
 }
 
-/// Runs a one-shot command through the platform's default shell.
-fn run_shell(root: &str, command: &str) -> Result<openidea_plugin::ProcessOutput, Error> {
-    let platform = shell::Platform::from_root(root);
+/// Opens a keyed terminal on a key that is not currently live. The key is
+/// recorded only after the host accepts the session, and released when the
+/// matching `TerminalExited` event arrives.
+fn open_unique_shell_session(
+    base_key: &str,
+    title: &str,
+    selected: shell::Shell,
+    executable: Option<&str>,
+    args: Vec<String>,
+) -> Result<String, Error> {
+    let key = free_terminal_key(base_key);
+    let id = open_shell_session(&key, title, selected, executable, args)?;
+    reserve_terminal_key(&key);
+    Ok(id)
+}
+
+/// Runs a one-shot command through the requested platform's default shell.
+fn run_shell_for(
+    platform: shell::Platform,
+    command: &str,
+) -> Result<openidea_plugin::ProcessOutput, Error> {
     let selected = platform.default_shell();
     host::run_process(selected.program(), &selected.command_args(command), None)
 }
 
+#[allow(dead_code)]
+fn run_shell(root: &str, command: &str) -> Result<openidea_plugin::ProcessOutput, Error> {
+    run_shell_for(shell::Platform::from_root(root), command)
+}
+
 /// Finds a program on PATH using the platform shell's native lookup command.
-fn locate_command(root: &str, program: &str) -> Option<String> {
-    let platform = shell::Platform::from_root(root);
+fn locate_command_for(platform: shell::Platform, program: &str) -> Option<String> {
     let command = match platform.default_shell() {
         shell::Shell::Sh => format!("command -v {program}"),
         _ => format!("where {program}"),
     };
-    let out = run_shell(root, &command).ok()?;
+    let out = run_shell_for(platform, &command).ok()?;
     if out.status != Some(0) {
         return None;
     }
@@ -130,16 +233,26 @@ fn locate_command(root: &str, program: &str) -> Option<String> {
     }
 }
 
-/// Command written into the PlatformIO terminal for the requested shell.
-fn pio_command_path_for(root: &str, selected: shell::Shell) -> String {
-    selected.command_path(&pio_path_for(root))
+#[allow(dead_code)]
+fn locate_command(root: &str, program: &str) -> Option<String> {
+    locate_command_for(shell::Platform::from_root(root), program)
 }
 
-/// Default command path wrapper used when no selection is needed.
-#[allow(dead_code)]
-fn pio_command_path(root: &str) -> String {
-    let platform = shell::Platform::from_root(root);
-    pio_command_path_for(root, platform.default_shell())
+/// cmd.exe cannot receive embedded quotes safely through the process launcher,
+/// so cmd commands prepend the Core directories to PATH once and invoke `pio`
+/// by name. That also handles a user profile containing spaces and keeps
+/// `&&` grouping intact for Upload + Monitor.
+fn cmd_core_path_prefix() -> &'static str {
+    "set PATH=%USERPROFILE%\\.platformio\\penv\\Scripts;%USERPROFILE%\\.platformio\\penv\\bin;%PATH%& "
+}
+
+/// Command written into the PlatformIO terminal for the requested shell.
+fn pio_command_path_for(root: &str, selected: shell::Shell) -> String {
+    if selected == shell::Shell::Cmd {
+        "pio".to_string()
+    } else {
+        selected.command_path(&pio_path_for(root))
+    }
 }
 
 /// Detects the host platform and installed Windows shells by actually invoking
@@ -162,33 +275,87 @@ fn detect_host_shells() -> (shell::Platform, Vec<shell::DetectedShell>) {
     }
 }
 
+/// Probes PowerShell directly when the cmd.exe-based discovery probe is not
+/// available (for example because the optional `process:cmd.exe` grant was
+/// denied). Only PowerShell variants are probed directly: unlike bash.exe they
+/// cannot be confused between MSYS2, Git Bash and Cygwin.
+fn probe_windows_alternates_without_cmd() -> Vec<shell::DetectedShell> {
+    use shell::{DetectedShell, DetectedShellKind};
+    let mut detected = Vec::new();
+    for kind in [DetectedShellKind::Pwsh, DetectedShellKind::PowerShell] {
+        let shell = kind.shell();
+        let args = ["-NoLogo", "-NoProfile", "-Command", "exit 0"]
+            .iter()
+            .map(|arg| arg.to_string())
+            .collect::<Vec<_>>();
+        if host::run_process(shell.program(), &args, None).is_ok() {
+            detected.push(DetectedShell {
+                kind,
+                path: shell.program().to_string(),
+            });
+        }
+    }
+    detected
+}
+
+/// Resolves the host platform from the probe, with a native Windows project
+/// root as a fallback when the probe cannot run (for example because the
+/// optional `process:cmd.exe` grant was denied). POSIX drive paths such as
+/// `/c/...` stay Unix unless the probe proves this is Windows, so an ordinary
+/// Linux directory is never mistaken for a Windows install.
+fn resolve_host_shells(root: &str) -> (shell::Platform, Vec<shell::DetectedShell>) {
+    let (platform, detected) = detect_host_shells();
+    if platform == shell::Platform::Unix && shell::is_native_windows_root(root) {
+        (
+            shell::Platform::Windows,
+            probe_windows_alternates_without_cmd(),
+        )
+    } else {
+        (platform, detected)
+    }
+}
+
 /// Detects installed alternate shells for the shell-selection UI.
 #[allow(dead_code)]
-fn detect_available_shells(_root: &str) -> Vec<shell::DetectedShell> {
-    detect_host_shells().1
+fn detect_available_shells(root: &str) -> Vec<shell::DetectedShell> {
+    resolve_host_shells(root).1
 }
 
 const SHELL_STORAGE_KEY: &str = "shell";
 const SHELL_SETTING_KEY: &str = "shell";
 const SHELL_AUTO: &str = "auto";
 
-fn explicit_shell_choice(value: Option<String>) -> Option<String> {
+fn shell_choice_value(value: Option<String>) -> Option<String> {
     value
         .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case(SHELL_AUTO))
+        .filter(|v| !v.is_empty())
 }
 
 /// The user's global shell selection. The plugin storage value is updated by
 /// the picker; the declared `shell` setting can supply an initial choice.
+/// `"auto"` is kept as an explicit value so the user can return to automatic
+/// priority after choosing a concrete shell.
 fn stored_shell_choice() -> Option<String> {
-    explicit_shell_choice(host::storage::get(SHELL_STORAGE_KEY).ok().flatten())
-        .or_else(|| explicit_shell_choice(host::setting_string(SHELL_SETTING_KEY)))
+    shell_choice_value(host::storage::get(SHELL_STORAGE_KEY).ok().flatten())
+        .or_else(|| shell_choice_value(host::setting_string(SHELL_SETTING_KEY)))
+}
+
+/// True when the picker is explicitly set to automatic selection.
+fn shell_auto_selected() -> bool {
+    matches!(
+        host::storage::get(SHELL_STORAGE_KEY)
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(str::trim),
+        Some(value) if value.eq_ignore_ascii_case(SHELL_AUTO)
+    )
 }
 
 /// Resolves the shell to use for a project: the saved choice when available,
 /// otherwise the first installed shell by automatic priority.
-fn selected_shell_and_path(_root: &str) -> (shell::Platform, shell::Shell, Option<String>) {
-    let (platform, detected) = detect_host_shells();
+fn selected_shell_and_path(root: &str) -> (shell::Platform, shell::Shell, Option<String>) {
+    let (platform, detected) = resolve_host_shells(root);
     let stored = stored_shell_choice();
     let (selected, path) =
         shell::resolve_shell_with_path(platform, &detected, stored.as_deref());
@@ -201,8 +368,11 @@ fn selected_shell_for(root: &str) -> shell::Shell {
 }
 
 /// Shell picker state: available choices and the resolved selected shell.
-fn shell_picker_state(_root: Option<&str>) -> (shell::Platform, Vec<shell::Shell>, shell::Shell) {
-    let (platform, detected) = detect_host_shells();
+fn shell_picker_state(root: Option<&str>) -> (shell::Platform, Vec<shell::Shell>, shell::Shell) {
+    let (platform, detected) = match root {
+        Some(root) => resolve_host_shells(root),
+        None => detect_host_shells(),
+    };
     let available = shell::available_shells(platform, &detected);
     let stored = stored_shell_choice();
     let selected = shell::resolve_shell(platform, &detected, stored.as_deref());
@@ -210,9 +380,13 @@ fn shell_picker_state(_root: Option<&str>) -> (shell::Platform, Vec<shell::Shell
 }
 
 fn persist_shell_choice(_ctx: &Invocation, value: &str) -> Result<(), Error> {
-    let (platform, detected) = detect_host_shells();
-    let selected = shell::resolve_shell(platform, &detected, Some(value));
-    host::storage::set(SHELL_STORAGE_KEY, selected.id())?;
+    let value = value.trim();
+    let stored = if value.is_empty() || value.eq_ignore_ascii_case(SHELL_AUTO) {
+        SHELL_AUTO
+    } else {
+        value
+    };
+    host::storage::set(SHELL_STORAGE_KEY, stored)?;
     host::refresh_view(VIEW);
     Ok(())
 }
@@ -239,7 +413,8 @@ impl Plugin for Main {
     fn handle_events(&mut self, events: &[openidea_plugin::Event], _ctx: &Invocation) {
         for event in events {
             let Some(exited) = event.terminal_exited() else { continue };
-            if exited.key == "monitor" || exited.key == "pio" || exited.key.starts_with("pio:") {
+            release_terminal_key(&exited.key);
+            if is_plugin_terminal_key(&exited.key) {
                 // OpenIDEA hides the terminal tool window when its last tab exits;
                 // bring this plugin's pane back instead of leaving the bottom dock
                 // collapsed. The terminal session itself has already ended.
@@ -306,10 +481,15 @@ impl Views for Main {
         let has_env = active_env_obj.is_some();
         let env_count = ini.as_ref().map(|i| i.envs.len()).unwrap_or(0);
 
-        // Build an HTML board-details view (themed).
         // Build an HTML board-details view (themed). Single scroll container
         // inside the iframe so there's no double scrollbar with the panel.
-        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let esc = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&#39;")
+        };
 
         let env_buttons = match &ini {
             Some(i) => i
@@ -331,17 +511,24 @@ impl Views for Main {
 
         let (_shell_platform, shell_choices, selected_shell) =
             shell_picker_state(root.as_deref());
-        let shell_options = shell_choices
-            .iter()
-            .map(|choice| {
-                let selected = if *choice == selected_shell { " selected" } else { "" };
-                format!(
-                    r#"<option value="{id}"{selected}>{label}</option>"#,
-                    id = esc(choice.id()),
-                    label = esc(choice.label()),
-                )
-            })
-            .collect::<String>();
+        let auto_mode = shell_auto_selected();
+        let mut shell_options = format!(
+            r#"<option value="{}"{}>Automatic</option>"#,
+            SHELL_AUTO,
+            if auto_mode { " selected" } else { "" }
+        );
+        shell_options.extend(shell_choices.iter().map(|choice| {
+            let selected = if !auto_mode && *choice == selected_shell {
+                " selected"
+            } else {
+                ""
+            };
+            format!(
+                r#"<option value="{id}"{selected}>{label}</option>"#,
+                id = esc(choice.id()),
+                label = esc(choice.label()),
+            )
+        }));
 
         let board_details_html = match &active_env_obj {
             Some(e) => {
@@ -666,7 +853,12 @@ document.querySelectorAll('.lib-item').forEach(el => el.addEventListener('click'
                             ];
                             match project.run_process("python3", &pio_args(&root, &args), None) {
                                 Ok(out) if out.status == Some(0) => {
-                                    host::notify(NotificationLevel::Info, "PlatformIO", &format!("Added environment for board `{}`.", board_id));
+                                    let activated = activate_env_for_board(&project, &root, board_id);
+                                    let detail = match activated {
+                                        Some(env) => format!("Added and activated environment `{}` for board `{}`.", env, board_id),
+                                        None => format!("Added environment for board `{}`.", board_id),
+                                    };
+                                    host::notify(NotificationLevel::Info, "PlatformIO", &detail);
                                     update_code_index(&project, &root);
                                 }
                                 Ok(out) => {
@@ -696,7 +888,6 @@ document.querySelectorAll('.lib-item').forEach(el => el.addEventListener('click'
                     if let Some(project) = ctx.project() {
                         if let Ok(root) = project.root() {
                             let q = query.trim();
-                            let _ = host::storage::set(&format!("lib-query:{}", root), q);
                             let _ = host::storage::set(&format!("lib-query:{}", root), q);
                             // run pio lib search (--json-output); empty query lists the default set
                             let mut search_args = vec!["lib".to_string(), "search".to_string()];
@@ -796,13 +987,15 @@ impl Main {
                     let shell_cmd = monitor_shell_command(&root, &project, &env, selected_shell);
                     let args = selected_shell
                         .command_args_with_executable(shell_path.as_deref(), &shell_cmd);
+                    let monitor_key = monitor_terminal_key(&root, &env);
                     open_shell_session(
-                        "monitor",
+                        &monitor_key,
                         "Monitor",
                         selected_shell,
                         shell_path.as_deref(),
                         args,
                     )?;
+                    reserve_terminal_key(&monitor_key);
                     return Ok(None);
                 }
 
@@ -821,6 +1014,11 @@ impl Main {
                     pio_task_shell_command(id, &pio, &env, &root, selected_shell)
                         .expect("handled task id")
                 };
+                let shell_cmd = if selected_shell == shell::Shell::Cmd {
+                    format!("{}{}", cmd_core_path_prefix(), shell_cmd)
+                } else {
+                    shell_cmd
+                };
 
                 // Run the command directly through the terminal API using the
                 // shell's non-interactive invocation; it starts executing as soon
@@ -838,7 +1036,7 @@ impl Main {
                         &shell_cmd,
                     )
                 });
-                open_shell_session(
+                open_unique_shell_session(
                     &terminal_key,
                     "PlatformIO",
                     selected_shell,
@@ -849,9 +1047,10 @@ impl Main {
             }
             "terminal" => {
                 let (platform, selected, selected_path) = selected_shell_and_path(&root);
-                let terminal_key = pio_terminal_key_for(platform, selected);
+                let terminal_key = terminal_key_for(platform, selected);
                 let args = selected
                     .interactive_args_with_executable(platform, selected_path.as_deref());
+                // Reuse/focus an already open interactive Terminal tab.
                 open_shell_session(
                     &terminal_key,
                     "PlatformIO",
@@ -859,6 +1058,7 @@ impl Main {
                     selected_path.as_deref(),
                     args,
                 )?;
+                reserve_terminal_key(&terminal_key);
                 Ok(None)
             }
             "install-python" => {
@@ -913,12 +1113,46 @@ impl Main {
 }
 
 
-/// Shell-fragment form of `env_flag`, for use in a reusable `sh` terminal.
-fn env_flag_shell(env: &str) -> String {
+/// Escapes cmd.exe metacharacters with carets instead of adding quotes, which
+/// the process launcher would escape in a form cmd.exe does not understand.
+fn cmd_escape_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '-' | '.' | ':' | '/' | '\\' | '@' | '+' | '=' | ',' | '~')
+        {
+            out.push(c);
+        } else {
+            out.push('^');
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Quotes a value only when it could be split or interpreted by the shell.
+/// Ordinary environment names and port names stay readable and unchanged.
+fn shell_value(selected_shell: shell::Shell, value: &str) -> String {
+    let safe = !value.is_empty()
+        && value.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | ':' | '/' | '\\' | '@' | '+' | '=' | ',' | '~')
+        });
+    if safe {
+        value.to_string()
+    } else if selected_shell == shell::Shell::Cmd {
+        cmd_escape_value(value)
+    } else {
+        selected_shell.quote_arg(value)
+    }
+}
+
+/// Shell-fragment form of `env_flag`, quoted for the selected shell.
+fn env_flag_shell(env: &str, selected_shell: shell::Shell) -> String {
     if env.is_empty() {
         String::new()
     } else {
-        format!(" -e {}", env)
+        format!(" -e {}", shell_value(selected_shell, env))
     }
 }
 
@@ -958,30 +1192,30 @@ fn pio_task_shell_command(
 ) -> Option<String> {
     let dir = project_dir_flag_shell(root, selected_shell);
     Some(match id {
-        "build" => format!("{} run{}{}", pio, env_flag_shell(env), dir),
+        "build" => format!("{} run{}{}", pio, env_flag_shell(env, selected_shell), dir),
         "upload" => format!(
             "{} run{} -t upload{}{}",
             pio,
-            env_flag_shell(env),
-            port_flag_shell(root, "upload"),
+            env_flag_shell(env, selected_shell),
+            port_flag_shell(root, "upload", selected_shell),
             dir
         ),
-        "check" => format!("{} check{}{}", pio, env_flag_shell(env), dir),
-        "clean" => format!("{} run{} -t clean{}", pio, env_flag_shell(env), dir),
-        "test" => format!("{} test{}{}", pio, env_flag_shell(env), dir),
+        "check" => format!("{} check{}{}", pio, env_flag_shell(env, selected_shell), dir),
+        "clean" => format!("{} run{} -t clean{}", pio, env_flag_shell(env, selected_shell), dir),
+        "test" => format!("{} test{}{}", pio, env_flag_shell(env, selected_shell), dir),
         "upload-monitor" => {
             let upload = format!(
                 "{} run{} -t upload{}{}",
                 pio,
-                env_flag_shell(env),
-                port_flag_shell(root, "upload"),
+                env_flag_shell(env, selected_shell),
+                port_flag_shell(root, "upload", selected_shell),
                 dir
             );
             let monitor = format!(
                 "{} device monitor{}{}{}",
                 pio,
-                env_flag_shell(env),
-                port_flag_shell(root, "monitor"),
+                env_flag_shell(env, selected_shell),
+                port_flag_shell(root, "monitor", selected_shell),
                 dir
             );
             match selected_shell {
@@ -1006,6 +1240,10 @@ fn finite_task_name(id: &str) -> Option<&'static str> {
         "clean" => Some("Clean"),
         "test" => Some("Test"),
         "upgrade-core" => Some("Upgrade Core"),
+        "run-command" => Some("Run Command"),
+        // Upload + Monitor ends when the monitor session ends; wrapping it
+        // keeps a failed upload's exit code and adds the same completion hold.
+        "upload-monitor" => Some("Upload + Monitor"),
         _ => None,
     }
 }
@@ -1030,13 +1268,14 @@ fn stored_port(root: &str) -> Option<String> {
     host::storage::get(&format!("port:{}", root)).ok().flatten()
 }
 
-fn port_flag_shell(root: &str, kind: &str) -> String {
+fn port_flag_shell(root: &str, kind: &str, selected_shell: shell::Shell) -> String {
     match stored_port(root) {
         Some(p) if !p.is_empty() => {
+            let value = shell_value(selected_shell, &p);
             if kind == "upload" {
-                format!(" --upload-port {}", p)
+                format!(" --upload-port {}", value)
             } else if kind == "monitor" {
-                format!(" -p {}", p)
+                format!(" -p {}", value)
             } else {
                 String::new()
             }
@@ -1053,10 +1292,15 @@ fn monitor_shell_command(
 ) -> String {
     let pio = pio_command_path_for(root, selected_shell);
     format!(
-        "{} device monitor{}{}{}{}",
+        "{}{} device monitor{}{}{}{}",
+        if selected_shell == shell::Shell::Cmd {
+            cmd_core_path_prefix()
+        } else {
+            ""
+        },
         pio,
-        env_flag_shell(env),
-        port_flag_shell(root, "monitor"),
+        env_flag_shell(env, selected_shell),
+        port_flag_shell(root, "monitor", selected_shell),
         monitor_baud_flag_shell(project, root),
         project_dir_flag_shell(root, selected_shell)
     )
@@ -1070,7 +1314,22 @@ fn monitor_baud_flag_shell(project: &openidea_plugin::host::Project, root: &str)
             if let Some(speed) = &env.monitor_speed {
                 let speed = speed.trim();
                 if !speed.is_empty() {
-                    return format!(" -b {}", speed);
+                    // `monitor_speed` comes from the project file and is only
+                    // meaningful as a positive integer. Reject anything else
+                    // instead of interpolating arbitrary shell syntax.
+                    let valid = speed.chars().all(|c| c.is_ascii_digit())
+                        && speed.parse::<u32>().map(|n| n > 0).unwrap_or(false);
+                    if valid {
+                        return format!(" -b {}", speed);
+                    }
+                    host::notify(
+                        NotificationLevel::Error,
+                        "PlatformIO",
+                        &format!(
+                            "Ignoring invalid monitor_speed `{}` in [env:{}]; expected a positive integer.",
+                            speed, env_name
+                        ),
+                    );
                 }
             }
         }
@@ -1136,7 +1395,13 @@ fn set_port(project: &openidea_plugin::host::Project, root: &str) {
             return;
         }
     };
-    let devices = boards::parse_devices(&out);
+    let devices = match boards::parse_devices_result(&out) {
+        Ok(devices) => devices,
+        Err(msg) => {
+            host::notify(NotificationLevel::Error, "PlatformIO", &msg);
+            return;
+        }
+    };
     let items = port_picker_items(&devices);
     match host::pick("Serial port", &items) {
         Ok(Some(selection)) if selection == AUTO_PORT_KEY => {
@@ -1183,11 +1448,25 @@ fn board_info(platform: &str, board: &str) -> Option<boards::BoardInfo> {
 
 fn explain(err: Error) -> Error {
     let msg = err.to_string();
-    if msg.to_lowercase().contains("denied") {
-        if msg.contains("process:sh") || msg.contains("process:cmd.exe") {
-            "Shell is not approved. Open Settings › Plugins › PlatformIO and approve the default shell grant (`process:sh` on Linux/macOS, `process:cmd.exe` on Windows).".into()
-        } else {
+    if msg.to_lowercase().contains("denied") || msg.contains("was not found on PATH when this permission was allowed") {
+        let shell_grant = [
+            "process:sh",
+            "process:cmd.exe",
+            "process:powershell.exe",
+            "process:pwsh.exe",
+            "process:bash.exe",
+        ]
+        .iter()
+        .find(|cap| msg.contains(**cap));
+        if let Some(grant) = shell_grant {
+            format!(
+                "Shell is not approved. Open Settings › Plugins › PlatformIO and approve the shell grant `{grant}` in the PlatformIO details (shell grants are optional because they are platform-specific)."
+            )
+            .into()
+        } else if msg.contains("process:python3") || msg.contains("python3") {
             "Python 3 is not approved. Open Settings › Plugins › PlatformIO and approve `process:python3` (it is on PATH).".into()
+        } else {
+            err
         }
     } else {
         err
@@ -1197,10 +1476,10 @@ fn explain(err: Error) -> Error {
 // ---------- install python ----------
 
 fn install_python(_ctx: &Invocation, root: &str) {
-    let platform = shell::Platform::from_root(root);
+    let platform = resolve_host_shells(root).0;
 
     // Already available?
-    if let Some(path) = locate_command(root, "python3") {
+    if let Some(path) = locate_command_for(platform, "python3") {
         host::notify(NotificationLevel::Info, "PlatformIO", &format!("Python 3 already available: {}", path));
         return;
     }
@@ -1214,7 +1493,7 @@ fn install_python(_ctx: &Invocation, root: &str) {
         return;
     }
 
-    let os = run_shell(root, "uname -s")
+    let os = run_shell_for(platform, "uname -s")
         .ok()
         .map(|o| o.stdout.trim().to_string())
         .unwrap_or_default();
@@ -1222,7 +1501,7 @@ fn install_python(_ctx: &Invocation, root: &str) {
     let pkg_cmd: Option<&str> = match os.as_str() {
         "Darwin" => {
             // Homebrew?
-            let brew = locate_command(root, "brew");
+            let brew = locate_command_for(platform, "brew");
             if brew.is_none() {
                 host::notify(
                     NotificationLevel::Error,
@@ -1235,7 +1514,7 @@ fn install_python(_ctx: &Invocation, root: &str) {
         }
         "Linux" => {
             // Pick a package manager.
-            let has = |name: &str| locate_command(root, name).is_some();
+            let has = |name: &str| locate_command_for(platform, name).is_some();
             if has("apt-get") {
                 Some("sudo apt-get update && sudo apt-get install -y python3")
             } else if has("dnf") {
@@ -1294,8 +1573,9 @@ fn install_python(_ctx: &Invocation, root: &str) {
 // ---------- install core ----------
 
 fn install_core(ctx: &Invocation, project: &openidea_plugin::host::Project, root: &str) {
+    let platform = resolve_host_shells(root).0;
     // Python 3 is required to run the installer and Core.
-    let python_ok = locate_command(root, "python3").is_some();
+    let python_ok = locate_command_for(platform, "python3").is_some();
     if !python_ok {
         host::notify(
             NotificationLevel::Error,
@@ -1380,7 +1660,13 @@ fn add_board_dialog(_ctx: &Invocation, project: &openidea_plugin::host::Project,
             return;
         }
     };
-    let boards = boards::parse_boards(&boards_json);
+    let boards = match boards::parse_boards_result(&boards_json) {
+        Ok(boards) => boards,
+        Err(msg) => {
+            host::notify(NotificationLevel::Error, "PlatformIO", &msg);
+            return;
+        }
+    };
 
     let board_items: Vec<PickItem> = boards
         .iter()
@@ -1442,15 +1728,16 @@ fn write_clangd_config(project: &openidea_plugin::host::Project) {
         }
         _ => "~/.platformio".to_string(),
     };
-    // ~ won't expand inside .clangd, so resolve to an absolute home path.
+    // ~ won't expand inside .clangd, so resolve to an absolute home path via
+    // Python (independent of the shell and any spaces in the home directory).
     let core_dir = if core_dir.starts_with('~') {
-        // Fall back: ask the selected shell to expand.
-        let platform = shell::Platform::from_root(&root);
-        let selected = platform.default_shell();
-        let expanded = selected.command_path(&core_dir);
-        run_shell(&root, &format!("echo {}", expanded))
+        let code = format!("import os;print(os.path.expanduser({core_dir:?}))");
+        project
+            .run_process("python3", &["-c".to_string(), code], None)
             .ok()
+            .filter(|o| o.status == Some(0))
             .map(|o| o.stdout.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or(core_dir)
     } else {
         core_dir
@@ -1802,14 +2089,42 @@ fn install_library_spec(project: &openidea_plugin::host::Project, root: &str, sp
 
 // ---------- detect board ----------
 
-fn existing_env_for_board(project: &openidea_plugin::host::Project, board_id: &str) -> Option<String> {
-    let text = project.read_file("platformio.ini").ok()?;
-    let parsed = ini::parse(&text);
-    parsed
+/// Finds an environment whose `board =` value explicitly names `board_id`.
+/// An environment without a `board` key is not treated as that board merely
+/// because its section name happens to match the board id.
+fn env_name_for_board_from_text(text: &str, board_id: &str) -> Option<String> {
+    let board_id = board_id.trim();
+    if board_id.is_empty() {
+        return None;
+    }
+    ini::parse(text)
         .envs
         .into_iter()
-        .find(|env| env.board() == board_id)
+        .find(|env| {
+            env.board
+                .as_deref()
+                .map(str::trim)
+                .map(|board| board == board_id)
+                .unwrap_or(false)
+        })
         .map(|env| env.name)
+}
+
+fn existing_env_for_board(project: &openidea_plugin::host::Project, board_id: &str) -> Option<String> {
+    let text = project.read_file("platformio.ini").ok()?;
+    env_name_for_board_from_text(&text, board_id)
+}
+
+/// Activates the environment created for `board_id` after `pio project init`.
+fn activate_env_for_board(
+    project: &openidea_plugin::host::Project,
+    root: &str,
+    board_id: &str,
+) -> Option<String> {
+    let text = project.read_file("platformio.ini").ok()?;
+    let env = env_name_for_board_from_text(&text, board_id)?;
+    let _ = host::storage::set(&format!("active-env:{}", root), &env);
+    Some(env)
 }
 
 const BROWSE_ALL_BOARDS_KEY: &str = "browse-all";
@@ -1992,11 +2307,12 @@ fn apply_board_selection(project: &openidea_plugin::host::Project, root: &str, b
     ];
     match project.run_process("python3", &pio_args(root, &args), None) {
         Ok(out) if out.status == Some(0) => {
-            host::notify(
-                NotificationLevel::Info,
-                "PlatformIO",
-                &format!("Added environment for detected board `{}`.", board_id),
-            );
+            let activated = activate_env_for_board(project, root, board_id);
+            let detail = match activated {
+                Some(env) => format!("Added and activated environment `{}` for detected board `{}`.", env, board_id),
+                None => format!("Added environment for detected board `{}`.", board_id),
+            };
+            host::notify(NotificationLevel::Info, "PlatformIO", &detail);
             host::refresh_view(VIEW);
         }
         Ok(out) => {
@@ -2023,7 +2339,13 @@ fn detect_board(ctx: &Invocation, project: &openidea_plugin::host::Project, root
         &pio_args(root, &["device".to_string(), "list".to_string(), "--json-output".to_string()]),
         None,
     ) {
-        Ok(out) if out.status == Some(0) => boards::parse_devices(&out.stdout),
+        Ok(out) if out.status == Some(0) => match boards::parse_devices_result(&out.stdout) {
+            Ok(devices) => devices,
+            Err(msg) => {
+                host::notify(NotificationLevel::Error, "PlatformIO", &msg);
+                return;
+            }
+        },
         Ok(out) => {
             let msg = if out.stderr.trim().is_empty() { out.stdout } else { out.stderr };
             host::notify(NotificationLevel::Error, "PlatformIO", &format!("`pio device list` failed:\n{}", msg.trim()));
@@ -2767,8 +3089,11 @@ mod tests {
                 stderr: String::new(),
             })
         });
+        let mut plugin = Main::default();
+        plugin.activate(&host.context("darwin.platformio")).unwrap();
         Main.run_command("build", &host.invocation(), None).unwrap();
-        assert!(host.finish_terminal("pio").is_some());
+        let event = host.finish_terminal("pio").expect("first terminal exit event");
+        plugin.handle_events(&[event], &host.invocation());
         Main.run_command("build", &host.invocation(), None).unwrap();
         assert!(host.finish_terminal("pio").is_some());
         assert!(host.terminal_writes().is_empty());
@@ -2790,14 +3115,15 @@ mod tests {
             })
         });
         Main.run_command("monitor", &host.invocation(), None).unwrap();
-        assert!(host.finish_terminal("monitor").is_some());
+        let monitor_key = monitor_terminal_key("C:/project", "");
+        assert!(host.finish_terminal(&monitor_key).is_some());
         Main.run_command("build", &host.invocation(), None).unwrap();
         assert!(host.finish_terminal("pio").is_some());
         assert!(host.terminal_writes().is_empty());
     }
 
     #[test]
-    fn only_finite_tasks_get_completion_hold() {
+    fn finite_tasks_including_run_command_and_upload_monitor_get_completion_hold() {
         for (id, name) in [
             ("build", "Build"),
             ("upload", "Upload"),
@@ -2805,14 +3131,20 @@ mod tests {
             ("test", "Test"),
             ("check", "Check"),
             ("upgrade-core", "Upgrade Core"),
+            ("run-command", "Run Command"),
+            ("upload-monitor", "Upload + Monitor"),
         ] {
             assert_eq!(finite_task_name(id), Some(name));
             let args = finite_task_shell_args(id, shell::Shell::Sh, None, "pio run").unwrap();
             let script = args.last().unwrap();
             assert!(script.contains("sleep 10"), "{id}: {script}");
             assert!(script.contains(name), "{id}: {script}");
+            let ps = finite_task_shell_args(id, shell::Shell::PowerShell, None, "pio run").unwrap();
+            let ps_script = ps.last().unwrap();
+            assert!(ps_script.contains("Start-Sleep -Seconds 10"), "{id}: {ps_script}");
+            assert!(ps_script.contains("exit $pioExit"), "{id}: {ps_script}");
         }
-        for id in ["monitor", "upload-monitor", "run-command", "terminal"] {
+        for id in ["monitor", "terminal"] {
             assert_eq!(finite_task_name(id), None);
             assert!(finite_task_shell_args(id, shell::Shell::Sh, None, "pio run").is_none());
         }
@@ -2893,7 +3225,7 @@ mod tests {
         assert!(host.finish_terminal("pio:powershell").is_some());
 
         Main.run_command("terminal", &host.invocation(), None).unwrap();
-        assert!(host.finish_terminal("pio:powershell").is_some());
+        assert!(host.finish_terminal("pio-terminal:powershell").is_some());
     }
 
     #[test]
@@ -2966,7 +3298,7 @@ mod tests {
             monitor_shell_command("C:/project", &project, "esp32dev", shell::Shell::Cmd);
         assert_eq!(
             shell_cmd,
-            r"%USERPROFILE%\.platformio\penv\Scripts\pio.exe device monitor -e esp32dev -p COM5 -b 115200 --project-dir C:/project"
+            r"set PATH=%USERPROFILE%\.platformio\penv\Scripts;%USERPROFILE%\.platformio\penv\bin;%PATH%& pio device monitor -e esp32dev -p COM5 -b 115200 --project-dir C:/project"
         );
         assert_eq!(
             shell::Shell::Cmd.command_args(&shell_cmd),
@@ -2980,7 +3312,8 @@ mod tests {
         Main.run_command("monitor", &host.invocation(), None).unwrap();
         assert!(host.terminals().is_empty());
         assert!(host.terminal_writes().is_empty());
-        assert!(host.finish_terminal("monitor").is_some());
+        let monitor_key = monitor_terminal_key("C:/project", "esp32dev");
+        assert!(host.finish_terminal(&monitor_key).is_some());
     }
 
     #[test]
@@ -3004,7 +3337,8 @@ mod tests {
         );
         Main.run_command("monitor", &host.invocation(), None).unwrap();
         assert!(host.terminals().is_empty());
-        assert!(host.finish_terminal("monitor").is_some());
+        let monitor_key = monitor_terminal_key("/project", "");
+        assert!(host.finish_terminal(&monitor_key).is_some());
     }
 
     #[test]
@@ -3122,8 +3456,8 @@ mod tests {
             &[],
         );
         host::storage::set("port:/project", "COM3").unwrap();
-        assert_eq!(port_flag_shell("/project", "monitor"), " -p COM3");
-        assert_eq!(port_flag_shell("/project", "upload"), " --upload-port COM3");
+        assert_eq!(port_flag_shell("/project", "monitor", shell::Shell::Sh), " -p COM3");
+        assert_eq!(port_flag_shell("/project", "upload", shell::Shell::Sh), " --upload-port COM3");
         let project = host.invocation().project().unwrap();
         let stale = monitor_shell_command("/project", &project, "esp32dev", shell::Shell::Sh);
         assert!(stale.contains(" -e esp32dev -p COM3 -b 115200"), "{stale}");
@@ -3138,8 +3472,8 @@ mod tests {
         host.answer_next_prompt(Some(&["auto"]));
         Main.run_command("set-port", &host.invocation(), None).unwrap();
         assert_eq!(host.storage().get("port:/project"), None);
-        assert_eq!(port_flag_shell("/project", "monitor"), String::new());
-        assert_eq!(port_flag_shell("/project", "upload"), String::new());
+        assert_eq!(port_flag_shell("/project", "monitor", shell::Shell::Sh), String::new());
+        assert_eq!(port_flag_shell("/project", "upload", shell::Shell::Sh), String::new());
         let auto = monitor_shell_command("/project", &project, "esp32dev", shell::Shell::Sh);
         assert!(auto.contains(" -e esp32dev -b 115200"), "{auto}");
         assert!(!auto.contains(" -p "), "{auto}");
@@ -3154,6 +3488,283 @@ mod tests {
         host.open_editor("/project/platformio.ini", "ini", "[env:x]\n", &[]);
         let err = Main.run_command("build", &host.invocation(), None).unwrap_err();
         assert!(err.to_string().contains("process:sh") || err.to_string().contains("process:python3") || err.to_string().contains("not approved"));
+    }
+
+    #[test]
+    fn live_terminal_keys_get_fresh_generations() {
+        let base = "test-live-key";
+        release_terminal_key(base);
+        assert_eq!(free_terminal_key(base), base);
+        reserve_terminal_key(base);
+        assert_eq!(free_terminal_key(base), format!("{base}#2"));
+        reserve_terminal_key(&format!("{base}#2"));
+        assert_eq!(free_terminal_key(base), format!("{base}#3"));
+        release_terminal_key(base);
+        release_terminal_key(&format!("{base}#2"));
+    }
+
+    #[test]
+    fn task_started_while_another_task_is_live_opens_new_terminal() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:cmd.exe",
+        ]);
+        host.set_project_root(Some("C:/project"));
+        host.on_process("cmd.exe", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "C:\\Windows\\System32\\cmd.exe\r\n".into(),
+                stderr: String::new(),
+            })
+        });
+        Main.run_command("build", &host.invocation(), None).unwrap();
+        Main.run_command("upload", &host.invocation(), None).unwrap();
+        assert!(host.finish_terminal("pio#2").is_some());
+        assert!(host.finish_terminal("pio").is_some());
+        release_terminal_key("pio");
+        release_terminal_key("pio#2");
+    }
+
+    #[test]
+    fn terminal_tab_does_not_collide_with_a_running_task() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:cmd.exe",
+        ]);
+        host.set_project_root(Some("C:/project"));
+        host.on_process("cmd.exe", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "C:\\Windows\\System32\\cmd.exe\r\n".into(),
+                stderr: String::new(),
+            })
+        });
+        Main.run_command("build", &host.invocation(), None).unwrap();
+        Main.run_command("terminal", &host.invocation(), None).unwrap();
+        assert!(host.finish_terminal("pio-terminal").is_some());
+        assert!(host.finish_terminal("pio").is_some());
+        release_terminal_key("pio");
+        release_terminal_key("pio-terminal");
+    }
+
+    #[test]
+    fn monitor_key_changes_with_environment_and_port() {
+        let _host = MockHost::install().with_capabilities(&["storage"]);
+        host::storage::set("port:/project", "COM3").unwrap();
+        let old = monitor_terminal_key("/project", "esp32dev");
+        host::storage::set("port:/project", "COM5").unwrap();
+        let new_port = monitor_terminal_key("/project", "esp32dev");
+        let new_env = monitor_terminal_key("/project", "esp32s3");
+        assert_ne!(old, new_port);
+        assert_ne!(new_port, new_env);
+        assert_ne!(monitor_terminal_key("/project", ""), monitor_terminal_key("/project", "esp32dev"));
+    }
+
+    #[test]
+    fn shell_fragments_quote_unsafe_values() {
+        let _host = MockHost::install().with_capabilities(&["storage"]);
+        host::storage::set("port:/project", "COM 3;calc").unwrap();
+        assert_eq!(
+            port_flag_shell("/project", "monitor", shell::Shell::Sh),
+            " -p 'COM 3;calc'"
+        );
+        assert_eq!(
+            port_flag_shell("/project", "upload", shell::Shell::PowerShell),
+            " --upload-port 'COM 3;calc'"
+        );
+        assert_eq!(
+            env_flag_shell("my env;calc", shell::Shell::Sh),
+            " -e 'my env;calc'"
+        );
+        assert_eq!(
+            env_flag_shell("my env;calc", shell::Shell::PowerShell),
+            " -e 'my env;calc'"
+        );
+        assert_eq!(
+            env_flag_shell("my env;calc", shell::Shell::Cmd),
+            " -e my^ env^;calc"
+        );
+        let command = pio_task_shell_command(
+            "build",
+            "pio",
+            "my env;calc",
+            "/project",
+            shell::Shell::Sh,
+        )
+        .unwrap();
+        assert!(command.contains("-e 'my env;calc'"), "{command}");
+    }
+
+    #[test]
+    fn cmd_upload_monitor_keeps_conditional_monitor_after_path_prefix() {
+        let _host = MockHost::install().with_capabilities(&["storage"]);
+        let pio = pio_command_path_for("C:/project", shell::Shell::Cmd);
+        assert_eq!(pio, "pio");
+        let task = pio_task_shell_command(
+            "upload-monitor",
+            &pio,
+            "esp32dev",
+            "C:/project",
+            shell::Shell::Cmd,
+        )
+        .unwrap();
+        let command = format!("{}{}", cmd_core_path_prefix(), task);
+        assert!(
+            command.contains("pio run -e esp32dev -t upload --project-dir C:/project && pio device monitor"),
+            "{command}"
+        );
+        let wrapped = finite_task_shell_args("upload-monitor", shell::Shell::Cmd, None, &command)
+            .unwrap();
+        let script = wrapped.last().unwrap();
+        assert!(
+            script.find("&& pio device monitor").unwrap()
+                < script.find("& set PIO_EXIT").unwrap(),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn invalid_monitor_speed_is_rejected() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+        ]);
+        host.set_project_root(Some("/project"));
+        host.open_editor(
+            "/project/platformio.ini",
+            "ini",
+            "[env:esp32]\nplatform = espressif32\nmonitor_speed = 115200; calc\n",
+            &[],
+        );
+        host::storage::set("active-env:/project", "esp32").unwrap();
+        let project = host.invocation().project().unwrap();
+        assert_eq!(monitor_baud_flag_shell(&project, "/project"), String::new());
+        assert!(
+            host.notifications()
+                .iter()
+                .any(|n| n.body.contains("invalid monitor_speed")),
+            "{:?}",
+            host.notifications()
+        );
+    }
+
+    #[test]
+    fn shell_picker_can_return_to_automatic() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:cmd.exe",
+            "process:pwsh.exe",
+        ]);
+        host.set_project_root(Some("C:/project"));
+        host.on_process("cmd.exe", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: "C:\\Users\\harvey\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe\r\n".into(),
+                stderr: String::new(),
+            })
+        });
+        host::storage::set(SHELL_STORAGE_KEY, "pwsh").unwrap();
+        let view = Main.render("platformio", None, &host.invocation()).unwrap();
+        let Body::Html(html) = view.body else { panic!("html") };
+        assert!(html.contains(r#"<option value="pwsh" selected>PowerShell 7 (pwsh)</option>"#));
+
+        Main.handle(
+            "platformio",
+            ViewEvent::Message("shell:auto".into()),
+            &host.invocation(),
+        )
+        .unwrap();
+        assert_eq!(
+            host.storage().get(SHELL_STORAGE_KEY).map(String::as_str),
+            Some("auto")
+        );
+        let view = Main.render("platformio", None, &host.invocation()).unwrap();
+        let Body::Html(html) = view.body else { panic!("html") };
+        assert!(html.contains(r#"<option value="auto" selected>Automatic</option>"#));
+        assert!(!html.contains(r#"value="pwsh" selected"#));
+        assert_eq!(selected_shell_for("C:/project"), shell::Shell::Pwsh);
+    }
+
+    #[test]
+    fn windows_shell_detection_falls_back_to_powershell_without_cmd_grant() {
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "process:pwsh.exe",
+        ]);
+        host.set_project_root(Some("C:/project"));
+        host.on_process("pwsh.exe", |args, _| {
+            assert_eq!(
+                args,
+                &[
+                    "-NoLogo".to_string(),
+                    "-NoProfile".to_string(),
+                    "-Command".to_string(),
+                    "exit 0".to_string(),
+                ]
+            );
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        assert_eq!(selected_shell_for("C:/project"), shell::Shell::Pwsh);
+        let view = Main.render("platformio", None, &host.invocation()).unwrap();
+        let Body::Html(html) = view.body else { panic!("html") };
+        assert!(html.contains(r#"<option value="pwsh" selected>PowerShell 7 (pwsh)</option>"#), "{html}");
+    }
+
+    #[test]
+    fn boardless_environment_named_like_a_board_is_not_reused() {
+        assert_eq!(
+            env_name_for_board_from_text("[env:esp32dev]\nplatform = espressif32\n", "esp32dev"),
+            None
+        );
+        assert_eq!(
+            env_name_for_board_from_text("[env:esp32dev]\nboard = esp32dev\n", "esp32dev"),
+            Some("esp32dev".to_string())
+        );
+    }
+
+    #[test]
+    fn activating_environment_for_board_updates_active_env() {
+        let host = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        host.set_project_root(Some("/project"));
+        host.open_editor(
+            "/project/platformio.ini",
+            "ini",
+            "[env:esp32dev]\nplatform = espressif32\nboard = esp32dev\n",
+            &[],
+        );
+        let project = host.invocation().project().unwrap();
+        assert_eq!(
+            activate_env_for_board(&project, "/project", "esp32dev"),
+            Some("esp32dev".to_string())
+        );
+        assert_eq!(
+            host.storage().get("active-env:/project").map(String::as_str),
+            Some("esp32dev")
+        );
+    }
+
+    #[test]
+    fn view_escapes_quotes_in_environment_attributes() {
+        let host = MockHost::install().with_capabilities(&["project.read", "storage"]);
+        host.set_project_root(Some("/project"));
+        host.open_editor(
+            "/project/platformio.ini",
+            "ini",
+            "[env:a\" onmouseover=\"x]\nplatform = espressif32\n",
+            &[],
+        );
+        let view = Main.render("platformio", None, &host.invocation()).unwrap();
+        let Body::Html(html) = view.body else { panic!("html") };
+        assert!(!html.contains("data-env=\"a\" onmouseover"), "{html}");
+        assert!(html.contains("&quot;"), "{html}");
     }
 }
 

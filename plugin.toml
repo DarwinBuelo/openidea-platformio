@@ -18,13 +18,18 @@ required = [
   "project.read",
   "project.write",
   "process:python3",
+  "fs.read:~/.platformio",
+  "storage",
+]
+# Shell grants are platform-specific (sh on Unix, cmd.exe/PowerShell on
+# Windows, bash.exe for MSYS2/Cygwin). They are optional so installing on one
+# platform does not require approving programs that do not exist there.
+optional = [
   "process:sh",
   "process:cmd.exe",
   "process:powershell.exe",
   "process:pwsh.exe",
   "process:bash.exe",
-  "fs.read:~/.platformio",
-  "storage",
 ]
 
 [contributes.settings]

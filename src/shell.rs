@@ -24,13 +24,7 @@ impl Platform {
     /// (`//server/share/...`) paths. MSYS2/Git Bash and Cygwin can instead
     /// represent a Windows drive as `/c/...` or `/cygdrive/c/...`.
     pub fn from_root(root: &str) -> Self {
-        let bytes = root.as_bytes();
-        let drive = bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'/' || bytes[2] == b'\\');
-        let unc = root.starts_with("//") || root.starts_with(r"\\");
-        if drive || unc || is_posix_windows_drive(root) {
+        if is_native_windows_root(root) || is_posix_windows_drive(root) {
             Self::Windows
         } else {
             Self::Unix
@@ -41,6 +35,19 @@ impl Platform {
     pub fn default_shell(self) -> Shell {
         Shell::default_for(self)
     }
+}
+
+/// True for native Windows drive (`C:/...`, `d:\...`) and UNC (`//server/share`,
+/// `\\server\share`) roots. POSIX drive paths such as `/c/...` are ambiguous:
+/// they can mean MSYS2/Cygwin on Windows or an ordinary directory on Unix.
+pub fn is_native_windows_root(root: &str) -> bool {
+    let bytes = root.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    let unc = root.starts_with("//") || root.starts_with(r"\\");
+    drive || unc
 }
 
 fn is_posix_windows_drive(path: &str) -> bool {
@@ -301,7 +308,15 @@ impl Shell {
     /// `$env:USERPROFILE` and the call operator for quoted paths.
     pub fn command_path(self, path: &str) -> String {
         match self {
-            Self::Sh | Self::Msys2 | Self::Cygwin => path.to_string(),
+            Self::Sh | Self::Msys2 | Self::Cygwin => {
+                if path.starts_with("~/") || path.starts_with(r"~\") {
+                    // Tilde expansion is the only safe way to use the home
+                    // directory: quoting it would suppress the expansion.
+                    path.to_string()
+                } else {
+                    posix_quote(path)
+                }
+            }
             Self::Cmd => {
                 if let Some(rest) = path.strip_prefix("~/") {
                     format!("%USERPROFILE%\\{}", rest.replace('/', "\\"))
@@ -645,6 +660,7 @@ fn join_core(core_dir: &str, relative: &str) -> String {
 }
 
 /// Full candidate executable paths, in discovery order.
+#[allow(dead_code)]
 pub fn candidates(core_dir: &str, platform: Platform) -> Vec<String> {
     relative_candidates(platform)
         .iter()
@@ -653,6 +669,7 @@ pub fn candidates(core_dir: &str, platform: Platform) -> Vec<String> {
 }
 
 /// Returns the first candidate executable for which `exists` is true.
+#[allow(dead_code)]
 pub fn find_pio(
     core_dir: &str,
     platform: Platform,
@@ -670,16 +687,54 @@ pub fn default_pio_path(core_dir: &str, platform: Platform) -> String {
     join_core(core_dir, relative_candidates(platform)[0])
 }
 
+/// Every supported Core executable layout, independent of the inferred host
+/// platform. Used when a runtime probe can determine the real installation
+/// instead of guessing from the project path.
+pub const ALL_RELATIVE_CANDIDATES: &[&str] = &[
+    "penv/Scripts/pio.exe",
+    "penv/Scripts/platformio.exe",
+    "penv/bin/pio.exe",
+    "penv/bin/platformio.exe",
+    "penv/bin/pio",
+    "penv/Scripts/pio",
+];
+
+/// Full candidate paths across both Unix and Windows virtualenv layouts.
+pub fn all_candidates(core_dir: &str) -> Vec<String> {
+    ALL_RELATIVE_CANDIDATES
+        .iter()
+        .map(|relative| join_core(core_dir, relative))
+        .collect()
+}
+
+/// Returns the first existing PlatformIO executable across all layouts.
+pub fn find_pio_any(
+    core_dir: &str,
+    mut exists: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    all_candidates(core_dir).into_iter().find(|path| exists(path))
+}
+
 /// Python shim used to launch the discovered PlatformIO executable through
 /// the approved `python3` grant. The shim probes both `bin` and `Scripts`
 /// at runtime so a Core installed after the plugin loaded is still found.
+#[allow(dead_code)]
 pub fn python_shim(platform: Platform) -> String {
-    let list = relative_candidates(platform)
+    python_shim_for(relative_candidates(platform))
+}
+
+/// Platform-independent Python shim probing every supported Core layout.
+pub fn python_shim_all() -> String {
+    python_shim_for(ALL_RELATIVE_CANDIDATES)
+}
+
+fn python_shim_for(candidates: &[&str]) -> String {
+    let list = candidates
         .iter()
         .map(|relative| format!("\"{relative}\""))
         .collect::<Vec<_>>()
         .join(", ");
-    let first = relative_candidates(platform)[0];
+    let first = candidates[0];
     format!(
         "import os,sys\n\
          pio=os.path.expanduser('{DEFAULT_CORE_DIR}')\n\
@@ -832,6 +887,38 @@ mod tests {
     }
 
     #[test]
+    fn platform_independent_shim_and_lookup_cover_both_layouts() {
+        let shim = python_shim_all();
+        for expected in [
+            "\"penv/Scripts/pio.exe\"",
+            "\"penv/bin/pio.exe\"",
+            "\"penv/bin/pio\"",
+            "\"penv/Scripts/pio\"",
+        ] {
+            assert!(shim.contains(expected), "missing {expected} in {shim}");
+        }
+        assert_eq!(
+            find_pio_any(CORE, |path| path == "~/.platformio/penv/bin/pio"),
+            Some("~/.platformio/penv/bin/pio".to_string())
+        );
+        assert_eq!(
+            find_pio_any(CORE, |path| path == "~/.platformio/penv/Scripts/pio.exe"),
+            Some("~/.platformio/penv/Scripts/pio.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn native_windows_root_validation() {
+        assert!(is_native_windows_root("C:/project"));
+        assert!(is_native_windows_root(r"d:\work"));
+        assert!(is_native_windows_root("//server/share"));
+        assert!(is_native_windows_root(r"\\server\share"));
+        // POSIX drive paths are ambiguous and are not native Windows roots.
+        assert!(!is_native_windows_root("/c/Users/harvey/project"));
+        assert!(!is_native_windows_root("/project"));
+    }
+
+    #[test]
     fn shell_path_includes_both_venv_directories() {
         assert_eq!(
             sh_path_prefix(Platform::Unix),
@@ -915,9 +1002,10 @@ mod tests {
                 command,
             ]
         );
-        // Shell::Cmd.command_args passes the command as one argument. cmd.exe's
-        // surrounding quotation is added by the process launcher; adding quotes
-        // here would make the launcher escape them into the command text.
+        // cmd.exe receives the command as one argument; its surrounding
+        // quotation is added by the process launcher. The launcher escapes
+        // embedded quotes in a way cmd.exe does not understand, so cmd
+        // commands avoid quotes (lib.rs prepends the Core directory to PATH).
         assert!(!args[3].starts_with('"'));
         assert!(!args[3].ends_with('"'));
         assert!(!args[3].contains('/'));
@@ -936,6 +1024,12 @@ mod tests {
         assert_eq!(
             Shell::Cmd.path_prefix(Platform::Windows),
             "%USERPROFILE%\\.platformio\\penv\\Scripts;%USERPROFILE%\\.platformio\\penv\\bin"
+        );
+        // Absolute Unix paths with spaces must be quoted; tilde paths are
+        // left unquoted so the shell expands them.
+        assert_eq!(
+            Shell::Sh.command_path("/home/John Smith/.platformio/penv/bin/pio"),
+            "'/home/John Smith/.platformio/penv/bin/pio'"
         );
     }
 

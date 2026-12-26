@@ -399,12 +399,17 @@ pub fn parse_board_info(json: &str) -> Option<BoardInfo> {
 
 /// Parses `pio boards --json-output`.
 pub fn parse_boards(json: &str) -> Vec<Board> {
-    let Ok(value) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
-    };
-    let Some(arr) = value.as_array() else {
-        return Vec::new();
-    };
+    parse_boards_result(json).unwrap_or_default()
+}
+
+/// Like [`parse_boards`], but reports JSON that is not the expected array so
+/// callers can distinguish a parse failure from an empty board list.
+pub fn parse_boards_result(json: &str) -> Result<Vec<Board>, String> {
+    let value = serde_json::from_str::<Value>(json)
+        .map_err(|e| format!("`pio boards` returned invalid JSON: {e}"))?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "`pio boards` returned JSON that is not an array".to_string())?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
         let Some(obj) = item.as_object() else { continue };
@@ -429,17 +434,23 @@ pub fn parse_boards(json: &str) -> Vec<Board> {
                 .unwrap_or_default(),
         });
     }
-    out
+    Ok(out)
 }
 
 /// Parses `pio device list --json-output`.
+#[allow(dead_code)]
 pub fn parse_devices(json: &str) -> Vec<Device> {
-    let Ok(value) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
-    };
-    let Some(arr) = value.as_array() else {
-        return Vec::new();
-    };
+    parse_devices_result(json).unwrap_or_default()
+}
+
+/// Like [`parse_devices`], but reports unexpected JSON instead of silently
+/// returning an empty device list.
+pub fn parse_devices_result(json: &str) -> Result<Vec<Device>, String> {
+    let value = serde_json::from_str::<Value>(json)
+        .map_err(|e| format!("`pio device list` returned invalid JSON: {e}"))?;
+    let arr = value
+        .as_array()
+        .ok_or_else(|| "`pio device list` returned JSON that is not an array".to_string())?;
     let mut out = Vec::new();
     for item in arr {
         let Some(obj) = item.as_object() else { continue };
@@ -449,7 +460,7 @@ pub fn parse_devices(json: &str) -> Vec<Device> {
             hwid: get_str(obj, "hwid"),
         });
     }
-    out
+    Ok(out)
 }
 
 fn get_str(obj: &serde_json::Map<String, Value>, key: &str) -> String {
@@ -482,6 +493,17 @@ mod tests {
     fn ignores_garbage() {
         assert!(parse_boards("not json").is_empty());
         assert!(parse_boards("42").is_empty());
+    }
+
+    #[test]
+    fn result_parsers_report_unexpected_json() {
+        assert!(parse_boards_result("not json").is_err());
+        assert!(parse_boards_result("42").is_err());
+        assert!(parse_boards_result("{}").is_err());
+        assert!(parse_devices_result("not json").is_err());
+        assert!(parse_devices_result("{}").is_err());
+        assert_eq!(parse_devices_result("[]").unwrap().len(), 0);
+        assert_eq!(parse_boards_result(BOARDS_SAMPLE).unwrap().len(), 2);
     }
 
     const DEVICES_SAMPLE: &str = r#"[

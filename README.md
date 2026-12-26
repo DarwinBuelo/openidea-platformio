@@ -54,9 +54,9 @@ openidea-plugin link             # load this folder in the IDE (Settings › Plu
 
 1. If Python 3 is missing, run **PlatformIO: Install Python 3** first (Homebrew on macOS, apt/dnf/pacman on Linux).
 2. Run **PlatformIO: Install PlatformIO Core**, which downloads the official installer into `~/.platformio`.
-3. Approve `process:python3` and the default shell grant (`process:sh` on Linux/macOS, `process:cmd.exe` on Windows) in Settings › Plugins if prompted.
+3. Approve `process:python3` and the shell grant for your platform (`process:sh` on Linux/macOS, `process:cmd.exe` on Windows; `process:powershell.exe`, `process:pwsh.exe` or `process:bash.exe` for alternate shells) in Settings › Plugins.
 
-The plugin runs Core through the system `python3` (on `PATH`) and does not require PowerShell, Bash, MSYS2, or Cygwin.
+The plugin runs Core through the system `python3` (on `PATH`). Shell grants are optional because they are platform-specific; only the shell you use for Monitor, tasks, and the integrated Terminal needs to be approved. Build/Upload/Clean/Test still run through the selected shell, so approve that shell if prompted. On Windows, approving `process:cmd.exe` also lets shell discovery detect MSYS2 and Cygwin; without it PowerShell and PowerShell 7 are still detected directly.
 
 ## Usage
 
@@ -64,6 +64,7 @@ Feature testing needs a project with a `platformio.ini` open (e.g. `~/Documents/
 
 - Switch environments with the environment buttons or **Select Environment**.
 - Build / Upload / Monitor from the toolbar buttons, status bar, or Find Action.
+- Pick the shell with the **Shell** selector in the tool window. Choose **Automatic** to return to the detected priority order; the tool-window picker takes precedence over the `shell` setting once used.
 - Run **Update Code Index** (Code Index button) after building so IntelliSense resolves includes.
 
 ## Capabilities
@@ -73,13 +74,13 @@ The plugin requests these capabilities (approved on install):
 | Capability | Purpose |
 |---|---|
 | `project.read` / `project.write` | Read/write project files (`platformio.ini`, index files) |
-| `process:python3` | Run Core through the system Python |
-| `process:sh` | Default shell on Linux/macOS (shell helpers, terminal) |
-| `process:cmd.exe` | Default shell on Windows (shell helpers, terminal) |
-| `process:powershell.exe` / `process:pwsh.exe` | Windows PowerShell / PowerShell 7 terminal choices when selected |
-| `process:bash.exe` | Detected MSYS2 / Cygwin terminal choices when selected |
-| `fs.read:~/.platformio` | Detect an existing Core install |
-| `storage` | Persist active env, port, command history per project |
+| `process:python3` | Run Core through the system Python (required) |
+| `process:sh` | Default shell on Linux/macOS (optional, platform-specific) |
+| `process:cmd.exe` | Default shell on Windows (optional, platform-specific) |
+| `process:powershell.exe` / `process:pwsh.exe` | Windows PowerShell / PowerShell 7 terminal choices when selected (optional) |
+| `process:bash.exe` | Detected MSYS2 / Cygwin terminal choices when selected (optional) |
+| `fs.read:~/.platformio` | Detect an existing Core install (required) |
+| `storage` | Persist active env, port, command history per project (required) |
 
 ## Development
 
