@@ -51,18 +51,6 @@ fn release_terminal_key(key: &str) {
     });
 }
 
-fn is_plugin_terminal_key(key: &str) -> bool {
-    key == "pio"
-        || key.starts_with("pio:")
-        || key.starts_with("pio#")
-        || key == "pio-terminal"
-        || key.starts_with("pio-terminal:")
-        || key.starts_with("pio-terminal#")
-        || key == "pio-monitor"
-        || key.starts_with("pio-monitor:")
-        || key.starts_with("pio-monitor#")
-}
-
 /// Runs the plugin's own installed PlatformIO Core (in ~/.platformio) through
 /// the system python3, which is on PATH and needs no path prompt. The grant is
 /// on python3 only; Core itself is invoked by absolute path inside the shim.
@@ -414,12 +402,6 @@ impl Plugin for Main {
         for event in events {
             let Some(exited) = event.terminal_exited() else { continue };
             release_terminal_key(&exited.key);
-            if is_plugin_terminal_key(&exited.key) {
-                // OpenIDEA hides the terminal tool window when its last tab exits;
-                // bring this plugin's pane back instead of leaving the bottom dock
-                // collapsed. The terminal session itself has already ended.
-                let _ = host::reveal_view(VIEW);
-            }
         }
     }
 }
@@ -1024,18 +1006,10 @@ impl Main {
                 // shell's non-interactive invocation; it starts executing as soon
                 // as the PTY exists, with no injected newline/Enter.
                 let terminal_key = pio_terminal_key_for(platform, selected_shell);
-                let args = finite_task_shell_args(
-                    id,
-                    selected_shell,
+                let args = selected_shell.command_args_with_executable(
                     shell_path.as_deref(),
                     &shell_cmd,
-                )
-                .unwrap_or_else(|| {
-                    selected_shell.command_args_with_executable(
-                        shell_path.as_deref(),
-                        &shell_cmd,
-                    )
-                });
+                );
                 open_unique_shell_session(
                     &terminal_key,
                     "PlatformIO",
@@ -1227,40 +1201,6 @@ fn pio_task_shell_command(
         }
         "upgrade-core" => format!("{} upgrade", pio),
         _ => return None,
-    })
-}
-
-const FINITE_COMMAND_HOLD_SECONDS: u32 = 10;
-
-fn finite_task_name(id: &str) -> Option<&'static str> {
-    match id {
-        "build" => Some("Build"),
-        "upload" => Some("Upload"),
-        "check" => Some("Check"),
-        "clean" => Some("Clean"),
-        "test" => Some("Test"),
-        "upgrade-core" => Some("Upgrade Core"),
-        "run-command" => Some("Run Command"),
-        // Upload + Monitor ends when the monitor session ends; wrapping it
-        // keeps a failed upload's exit code and adds the same completion hold.
-        "upload-monitor" => Some("Upload + Monitor"),
-        _ => None,
-    }
-}
-
-fn finite_task_shell_args(
-    id: &str,
-    selected_shell: shell::Shell,
-    executable: Option<&str>,
-    shell_cmd: &str,
-) -> Option<Vec<String>> {
-    finite_task_name(id).map(|name| {
-        selected_shell.finite_command_args(
-            executable,
-            shell_cmd,
-            name,
-            FINITE_COMMAND_HOLD_SECONDS,
-        )
     })
 }
 
@@ -3123,34 +3063,6 @@ mod tests {
     }
 
     #[test]
-    fn finite_tasks_including_run_command_and_upload_monitor_get_completion_hold() {
-        for (id, name) in [
-            ("build", "Build"),
-            ("upload", "Upload"),
-            ("clean", "Clean"),
-            ("test", "Test"),
-            ("check", "Check"),
-            ("upgrade-core", "Upgrade Core"),
-            ("run-command", "Run Command"),
-            ("upload-monitor", "Upload + Monitor"),
-        ] {
-            assert_eq!(finite_task_name(id), Some(name));
-            let args = finite_task_shell_args(id, shell::Shell::Sh, None, "pio run").unwrap();
-            let script = args.last().unwrap();
-            assert!(script.contains("sleep 10"), "{id}: {script}");
-            assert!(script.contains(name), "{id}: {script}");
-            let ps = finite_task_shell_args(id, shell::Shell::PowerShell, None, "pio run").unwrap();
-            let ps_script = ps.last().unwrap();
-            assert!(ps_script.contains("Start-Sleep -Seconds 10"), "{id}: {ps_script}");
-            assert!(ps_script.contains("exit $pioExit"), "{id}: {ps_script}");
-        }
-        for id in ["monitor", "terminal"] {
-            assert_eq!(finite_task_name(id), None);
-            assert!(finite_task_shell_args(id, shell::Shell::Sh, None, "pio run").is_none());
-        }
-    }
-
-    #[test]
     fn automated_platformio_tasks_include_explicit_project_dir() {
         let _host = MockHost::install().with_capabilities(&["storage"]);
         let root = r"E:\Users\harvey\git\bt-mon";
@@ -3229,7 +3141,7 @@ mod tests {
     }
 
     #[test]
-    fn terminal_exit_reveals_platformio_view() {
+    fn terminal_exit_does_not_reveal_platformio_view() {
         let host = MockHost::install().with_capabilities(&[
             "project.read",
             "storage",
@@ -3248,7 +3160,7 @@ mod tests {
         Main.run_command("build", &host.invocation(), None).unwrap();
         let event = host.finish_terminal("pio").expect("terminal exit event");
         plugin.handle_events(&[event], &host.invocation());
-        assert!(host.revealed_views().iter().any(|view| view == VIEW));
+        assert!(host.revealed_views().is_empty());
     }
 
     #[test]
@@ -3614,14 +3526,6 @@ mod tests {
         assert!(
             command.contains("pio run -e esp32dev -t upload --project-dir C:/project && pio device monitor"),
             "{command}"
-        );
-        let wrapped = finite_task_shell_args("upload-monitor", shell::Shell::Cmd, None, &command)
-            .unwrap();
-        let script = wrapped.last().unwrap();
-        assert!(
-            script.find("&& pio device monitor").unwrap()
-                < script.find("& set PIO_EXIT").unwrap(),
-            "{script}"
         );
     }
 

@@ -223,46 +223,6 @@ impl Shell {
         }
     }
 
-    /// Arguments for a finite automated command that print a completion status,
-    /// keep the terminal alive for `delay_seconds`, then exit with the original
-    /// command's exit code.
-    pub fn finite_command_args(
-        self,
-        executable: Option<&str>,
-        command: &str,
-        command_name: &str,
-        delay_seconds: u32,
-    ) -> Vec<String> {
-        let wrapped = self.completion_delayed_command(command, command_name, delay_seconds);
-        match self {
-            Self::Cmd => vec![
-                "/Q".to_string(),
-                "/D".to_string(),
-                "/V:ON".to_string(),
-                "/C".to_string(),
-                wrapped,
-            ],
-            _ => self.command_args_with_executable(executable, &wrapped),
-        }
-    }
-
-    fn completion_delayed_command(
-        self,
-        command: &str,
-        command_name: &str,
-        delay_seconds: u32,
-    ) -> String {
-        match self {
-            Self::Cmd => cmd_completion_command(command, command_name, delay_seconds),
-            Self::PowerShell | Self::Pwsh => {
-                powershell_completion_command(command, command_name, delay_seconds)
-            }
-            Self::Sh | Self::Msys2 | Self::Cygwin => {
-                posix_completion_command(command, command_name, delay_seconds)
-            }
-        }
-    }
-
     /// Interactive arguments for a discovered bash executable, so an MSYS2
     /// launch cannot accidentally hand off to Git Bash or Cygwin via PATH.
     pub fn interactive_args_with_executable(
@@ -601,34 +561,6 @@ pub fn resolve_shell_with_path(
 
 fn posix_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
-}
-
-fn posix_completion_command(command: &str, command_name: &str, delay_seconds: u32) -> String {
-    let name = posix_quote(command_name);
-    format!(
-        "{command}\npio_exit=$?\nif [ \"$pio_exit\" -eq 0 ]; then\n  printf '\\n[PlatformIO] %s: success (exit code %s). Terminal will close in {delay_seconds} seconds.\\n' {name} \"$pio_exit\"\nelse\n  printf '\\n[PlatformIO] %s: failure (exit code %s). Terminal will close in {delay_seconds} seconds.\\n' {name} \"$pio_exit\"\nfi\nsleep {delay_seconds}\nexit \"$pio_exit\""
-    )
-}
-
-fn powershell_completion_command(command: &str, command_name: &str, delay_seconds: u32) -> String {
-    let name = command_name
-        .replace('`', "``")
-        .replace('"', "`\"")
-        .replace('$', "`$");
-    format!(
-        "{command}; $pioExit = $LASTEXITCODE; if ($null -eq $pioExit) {{ $pioExit = 0 }}; $pioStatus = 'failure'; if ($pioExit -eq 0) {{ $pioStatus = 'success' }}; Write-Host \"[PlatformIO] {name}: $pioStatus (exit code $pioExit). Terminal will close in {delay_seconds} seconds.\"; Start-Sleep -Seconds {delay_seconds}; exit $pioExit"
-    )
-}
-
-fn cmd_completion_command(command: &str, command_name: &str, delay_seconds: u32) -> String {
-    let name: String = command_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | ':' | '_' | '-'))
-        .collect();
-    let ping_count = delay_seconds.saturating_add(1);
-    format!(
-        "{command} & set PIO_EXIT=!ERRORLEVEL!& if not errorlevel 1 (echo [PlatformIO] {name}: success, exit code !PIO_EXIT!. Terminal will close in {delay_seconds} seconds.) else (echo [PlatformIO] {name}: failure, exit code !PIO_EXIT!. Terminal will close in {delay_seconds} seconds.) & timeout /T {delay_seconds} /NOBREAK >nul 2>nul || ping -n {ping_count} 127.0.0.1 >nul & exit /B !PIO_EXIT!"
-    )
 }
 
 /// Candidate executable paths relative to the PlatformIO Core directory.
@@ -1380,69 +1312,6 @@ mod tests {
         for shell in [Shell::Sh, Shell::Msys2, Shell::Cygwin] {
             assert!(!shell.command_args("pio run").iter().any(|arg| arg == "--login"));
         }
-    }
-
-    #[test]
-    fn finite_commands_keep_terminal_open_after_completion() {
-        for shell in [Shell::Sh, Shell::Msys2, Shell::Cygwin] {
-            let args = shell.finite_command_args(None, "pio run", "Build", 10);
-            let script = args.last().unwrap();
-            assert!(script.starts_with("pio run\n"), "{script}");
-            assert!(script.contains("pio_exit=$?"), "{script}");
-            assert!(script.contains("success"), "{script}");
-            assert!(script.contains("failure"), "{script}");
-            assert!(script.contains("exit code"), "{script}");
-            assert!(script.contains("Terminal will close in 10 seconds"), "{script}");
-            assert!(script.contains("sleep 10"), "{script}");
-            assert!(script.contains("exit \"$pio_exit\""), "{script}");
-            let completed = script.find("pio_exit=$?").unwrap();
-            let message = script.find("Terminal will close").unwrap();
-            let sleep = script.find("sleep 10").unwrap();
-            let exit = script.rfind("exit \"$pio_exit\"").unwrap();
-            assert!(completed < message && message < sleep && sleep < exit, "{script}");
-        }
-
-        for shell in [Shell::PowerShell, Shell::Pwsh] {
-            let args = shell.finite_command_args(None, "& pio run", "Build", 10);
-            assert!(args.iter().any(|arg| arg == "-NoProfile"));
-            let script = args.last().unwrap();
-            assert!(script.starts_with("& pio run;"), "{script}");
-            assert!(script.contains("$LASTEXITCODE"), "{script}");
-            assert!(script.contains("Start-Sleep -Seconds 10"), "{script}");
-            assert!(script.contains("exit $pioExit"), "{script}");
-            assert!(script.contains("Write-Host \"[PlatformIO] Build:"), "{script}");
-            assert!(script.contains("'success'") && script.contains("'failure'"), "{script}");
-            let message = script.find("Write-Host").unwrap();
-            let sleep = script.find("Start-Sleep").unwrap();
-            let exit = script.rfind("exit $pioExit").unwrap();
-            assert!(message < sleep && sleep < exit, "{script}");
-        }
-
-        let args = Shell::Cmd.finite_command_args(None, "pio run", "Build", 10);
-        assert_eq!(&args[..4], &["/Q", "/D", "/V:ON", "/C"]);
-        let script = &args[4];
-        assert!(script.starts_with("pio run &"), "{script}");
-        assert!(script.contains("set PIO_EXIT=!ERRORLEVEL!&"), "{script}");
-        assert!(script.contains("if not errorlevel 1"), "{script}");
-        assert!(script.contains("timeout /T 10 /NOBREAK"), "{script}");
-        assert!(script.contains("ping -n 11 127.0.0.1"), "{script}");
-        assert!(script.contains("exit /B !PIO_EXIT!"), "{script}");
-        assert!(script.contains("[PlatformIO] Build: success, exit code !PIO_EXIT!."), "{script}");
-        assert!(script.contains("[PlatformIO] Build: failure, exit code !PIO_EXIT!."), "{script}");
-        assert!(!script.contains('"'), "cmd wrapper must not embed double quotes: {script}");
-    }
-
-    #[test]
-    fn finite_msys2_command_does_not_use_login_startup() {
-        let args = Shell::Msys2.finite_command_args(
-            Some(r"C:\msys64\usr\bin\bash.exe"),
-            "pio run",
-            "Build",
-            10,
-        );
-        assert_eq!(args[0], "-c");
-        assert!(!args[1].contains("--login"));
-        assert!(args.last().unwrap().contains("sleep 10"));
     }
 
     #[test]
