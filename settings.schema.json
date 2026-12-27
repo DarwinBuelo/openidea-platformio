@@ -1,0 +1,19 @@
+{
+  "properties": {
+    "shell": {
+      "type": "string",
+      "title": "Terminal shell",
+      "description": "Shell used for PlatformIO terminals. \"auto\" picks sh on Linux/macOS, or the first installed Windows shell in order: MSYS2 Bash, PowerShell 7 (pwsh), Windows PowerShell 5.1, CMD. An unavailable selection falls back to the automatic choice.",
+      "enum": [
+        "auto",
+        "sh",
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "msys2",
+        "cygwin"
+      ],
+      "default": "auto"
+    }
+  }
+}

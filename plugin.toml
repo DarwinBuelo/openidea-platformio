@@ -1,11 +1,11 @@
 id = "darwin.platformio"
 name = "PlatformIO"
-version = "0.1.0"
+version = "0.1.1"
 description = "Brings PlatformIO Core into OpenIDEA: build, upload, monitor, and manage boards and libraries for embedded projects without leaving the IDE or using VS Code"
 authors = ["Darwin Buelo"]
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
 # vcs, ai, frameworks, tools, other.
-categories = ["tools", "frameworks", "language"]
+categories = ["tools", "frameworks"]
 icon = "icons/platformio.svg"
 engines.openidea = "^1.4"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
@@ -18,10 +18,23 @@ required = [
   "project.read",
   "project.write",
   "process:python3",
-  "process:sh",
   "fs.read:~/.platformio",
   "storage",
 ]
+# Shell grants are platform-specific (sh on Unix, cmd.exe/PowerShell on
+# Windows, bash.exe for MSYS2/Cygwin). They are optional so installing on one
+# platform does not require approving programs that do not exist there.
+optional = [
+  "process:sh",
+  "process:cmd.exe",
+  "process:powershell.exe",
+  "process:pwsh.exe",
+  "process:bash.exe",
+]
+
+[contributes.settings]
+title = "PlatformIO"
+schema = "settings.schema.json"
 
 [[contributes.views]]
 id = "platformio"
