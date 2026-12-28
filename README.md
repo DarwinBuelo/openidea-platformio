@@ -5,10 +5,10 @@ An OpenIDEA plugin that brings [PlatformIO Core](https://platformio.org) into th
 ## Features
 
 ### Core setup
-- **Install Python 3** — Homebrew on macOS, apt/dnf/pacman on Linux.
+- **Detect existing Core** — runs the approved `pio` executable directly (`process:pio`), so an existing install on `PATH` (including Homebrew's `/opt/homebrew/bin/pio`) works without shell detection. If `pio` is not on OpenIDEA's `PATH`, choose its executable in **Settings › Plugins › PlatformIO**.
 - **Install PlatformIO Core** — downloads the official installer into `~/.platformio`; reuses an existing install if present.
+- **Install Python 3** — Homebrew on macOS, apt/dnf/pacman on Linux (optional; uses `process:sh`).
 - **Show / Upgrade Core Version** — runs `pio --version` / `pio upgrade`.
-- Runs Core through the system `python3` (on `PATH`), so only the `process:python3` and `process:sh` grants are needed — no path prompt.
 
 ### Daily project loop
 - **Build**, **Upload**, **Clean**, **Test**, **Check** — run in keyed terminals against the approved `pio` binary, one reusable tab per operation.
@@ -29,13 +29,13 @@ An OpenIDEA plugin that brings [PlatformIO Core](https://platformio.org) into th
 ### Project management
 - **Set Port** — pick a serial port from `pio device list` (or `auto`), stored per project.
 - **New Project** — scaffold a project from a board + framework with sample code.
-- **Terminal** — open a shell with `pio` on `PATH`.
+- **Terminal** — open a shell with `pio` on `PATH` (optional `process:sh`).
 
 ## Requirements
 
 - OpenIDEA `^1.4`
-- Python 3 (installable from the plugin if missing)
-- PlatformIO Core (installable from the plugin into `~/.platformio`)
+- PlatformIO Core — an existing install on `PATH` (for example Homebrew's `/opt/homebrew/bin/pio`) is used directly through `process:pio`; if it is elsewhere, pick its executable in Settings › Plugins. Otherwise it can be installed from the plugin into `~/.platformio`.
+- Python 3 only for installing Core (optional)
 
 ## Installation
 
@@ -51,11 +51,11 @@ openidea-plugin link             # load this folder in the IDE (Settings › Plu
 
 ## First run
 
-1. If Python 3 is missing, run **PlatformIO: Install Python 3** first (Homebrew on macOS, apt/dnf/pacman on Linux).
-2. Run **PlatformIO: Install PlatformIO Core**, which downloads the official installer into `~/.platformio`.
-3. Approve `process:python3` (and `process:sh`) in Settings › Plugins if prompted.
+1. Approve the required `process:pio` capability in **Settings › Plugins › PlatformIO**.
+2. If PlatformIO Core is already installed (for example with `brew install platformio`), OpenIDEA resolves `pio` on `PATH` and the plugin uses it directly. If it is not on `PATH`, choose `/opt/homebrew/bin/pio` (or your install path) as the executable for `process:pio` in Settings › Plugins › PlatformIO.
+3. Otherwise, run **PlatformIO: Install PlatformIO Core**, which downloads the official installer into `~/.platformio`. That needs the optional `process:python3` grant; **Install Python 3** needs the optional `process:sh` grant.
 
-The plugin runs Core through the system `python3` (on `PATH`), so only those two grants are needed.
+The plugin drives `pio` directly with `process:pio`; it does not need `process:sh` for build, upload, monitor, check, test, or library commands.
 
 ## Usage
 
@@ -72,9 +72,10 @@ The plugin requests these capabilities (approved on install):
 | Capability | Purpose |
 |---|---|
 | `project.read` / `project.write` | Read/write project files (`platformio.ini`, index files) |
-| `process:python3` | Run Core through the system Python |
-| `process:sh` | Shell helpers (port detection, install) |
-| `fs.read:~/.platformio` | Detect an existing Core install |
+| `process:pio` (required) | Run PlatformIO Core directly; OpenIDEA resolves it from `PATH` or lets you choose its executable in Settings › Plugins |
+| `process:python3` (optional) | Install PlatformIO Core from the official installer |
+| `process:sh` (optional) | Install Python 3, open the Terminal shell, and run esptool for chip detection |
+| `fs.read:~/.platformio` | Read Core's packages/boards and detect a venv install |
 | `storage` | Persist active env, port, command history per project |
 
 ## Development

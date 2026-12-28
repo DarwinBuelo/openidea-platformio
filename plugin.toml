@@ -5,7 +5,7 @@ description = "Brings PlatformIO Core into OpenIDEA: build, upload, monitor, and
 authors = ["Darwin Buelo"]
 # Marketplace categories (up to 3): languages, themes, icon-themes, linters,
 # vcs, ai, frameworks, tools, other.
-categories = ["tools", "frameworks", "language"]
+categories = ["tools", "frameworks", "languages"]
 icon = "icons/platformio.svg"
 engines.openidea = "^1.4"
 # Built by `openidea-plugin build`. The code is loaded the first time one of
@@ -17,10 +17,13 @@ wasm = "dist/plugin.wasm"
 required = [
   "project.read",
   "project.write",
-  "process:python3",
-  "process:sh",
+  "process:pio",
   "fs.read:~/.platformio",
   "storage",
+]
+optional = [
+  "process:python3",
+  "process:sh",
 ]
 
 [[contributes.views]]

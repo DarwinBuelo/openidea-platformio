@@ -6,19 +6,67 @@ mod ini;
 mod tools;
 
 use openidea_plugin::views::{Body, Button, View, ViewEvent, Viewport, Views};
-use openidea_plugin::{Error, Invocation, NotificationLevel, PickItem, Plugin, host, register_plugin};
+use openidea_plugin::{Error, Event, Invocation, NotificationLevel, PickItem, Plugin, host, register_plugin};
 
 const VIEW: &str = "platformio";
 
-/// Runs the plugin's own installed PlatformIO Core (in ~/.platformio) through
-/// the system python3, which is on PATH and needs no path prompt. The grant is
-/// on python3 only; Core itself is invoked by absolute path inside the shim.
-const PIO_SHIM: &str = "import os,sys\npio=os.path.expanduser('~/.platformio/penv/bin/pio')\nos.execv(pio,[pio]+sys.argv[1:])";
+/// The PlatformIO Core executable. OpenIDEA's `process:pio` grant resolves it
+/// from PATH (for example Homebrew's `/opt/homebrew/bin/pio`), pins it by path
+/// and hash, and lets the user choose a different executable in Settings ›
+/// Plugins. The plugin always calls this declared program name.
+const PIO: &str = "pio";
 
-fn pio_args(args: &[String]) -> Vec<String> {
-    let mut v = vec!["-c".to_string(), PIO_SHIM.to_string()];
-    v.extend(args.iter().cloned());
-    v
+/// Where PlatformIO's official installer puts Core.
+const INSTALLER_PIO: &str = "~/.platformio/penv/bin/pio";
+
+/// Splits a command line into arguments, respecting single and double quotes
+/// and backslash escapes, with no shell expansion.
+fn split_args(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut token = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else if c == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                    token = true;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                    token = true;
+                } else if c.is_whitespace() {
+                    if token {
+                        out.push(std::mem::take(&mut cur));
+                        token = false;
+                    }
+                } else {
+                    cur.push(c);
+                    token = true;
+                }
+            }
+        }
+    }
+    if token {
+        out.push(cur);
+    }
+    out
 }
 
 #[derive(Default)]
@@ -32,6 +80,23 @@ impl Plugin for Main {
         _arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
         self.execute(id, ctx).map_err(explain)
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        for event in events {
+            let Some(exit) = event.terminal_exited() else { continue };
+            if exit.key != "upload-monitor" || exit.closed || exit.status != Some(0) {
+                continue;
+            }
+            let Some(project) = ctx.project() else { continue };
+            let Ok(root) = project.root() else { continue };
+            let env = active_env(&project, &root);
+            let mut args = vec!["device".to_string(), "monitor".to_string()];
+            args.extend(env_flag(&env));
+            args.extend(port_flag_args(&root, "monitor"));
+            let cmd = host::Command::new(PIO).args(args);
+            let _ = host::open_terminal_session("monitor", "PlatformIO: Monitor", &cmd);
+        }
     }
 }
 
@@ -70,7 +135,7 @@ impl Views for Main {
                 }
                 cargs.push("-t".to_string());
                 cargs.push("compiledb".to_string());
-                let out = p.run_process("python3", &pio_args(&cargs), None);
+                let out = p.run_process(PIO, &cargs, None);
                 if let Ok(o) = out {
                     if o.status == Some(0) {
                         write_clangd_config(p);
@@ -191,7 +256,7 @@ impl Views for Main {
             .unwrap_or(false);
         let modal_boards: Vec<boards::Board> = if board_browser_open {
             if let Some(p) = &project {
-                match p.run_process("python3", &pio_args(&["boards".to_string(), "--json-output".to_string()]), None) {
+                match p.run_process(PIO, &["boards".to_string(), "--json-output".to_string()], None) {
                     Ok(out) if out.status == Some(0) => boards::parse_boards(&out.stdout),
                     _ => Vec::new(),
                 }
@@ -421,7 +486,7 @@ document.querySelectorAll('.lib-item').forEach(el => el.addEventListener('click'
                                 board_id.to_string(),
                                 "--no-install-dependencies".to_string(),
                             ];
-                            match project.run_process("python3", &pio_args(&args), None) {
+                            match project.run_process(PIO, &args, None) {
                                 Ok(out) if out.status == Some(0) => {
                                     host::notify(NotificationLevel::Info, "PlatformIO", &format!("Added environment for board `{}`.", board_id));
                                     update_code_index(&project, &root);
@@ -461,11 +526,7 @@ document.querySelectorAll('.lib-item').forEach(el => el.addEventListener('click'
                                 search_args.push(q.to_string());
                             }
                             search_args.push("--json-output".to_string());
-                            let out = project.run_process(
-                                "python3",
-                                &pio_args(&search_args),
-                                None,
-                            );
+                            let out = project.run_process(PIO, &search_args, None);
                             let results = match out {
                                 Ok(o) if o.status == Some(0) => {
                                     // extract items array
@@ -548,57 +609,71 @@ impl Main {
                 if id == "monitor" {
                     let mut args = vec!["device".to_string(), "monitor".to_string()];
                     args.extend(env_flag(&env));
-                    let cmd = host::Command {
-                        program: "python3".to_string(),
-                        args: pio_args(&args),
-                        env: Vec::new(),
-                    };
-                    host::open_terminal_session("monitor", "Monitor", &cmd)?;
+                    args.extend(port_flag_args(&root, "monitor"));
+                    let cmd = host::Command::new(PIO).args(args);
+                    host::open_terminal_session("monitor", "PlatformIO: Monitor", &cmd)?;
                     return Ok(None);
                 }
 
-                // Everything else runs in one reusable shell terminal, so the tab
-                // stays open after the command finishes and is reused next time.
-                let pio = "~/.platformio/penv/bin/pio";
-                let shell_cmd = match id {
-                    "build" => format!("{} run{}", pio, env_flag_shell(&env)),
-                    "upload" => format!("{} run{} -t upload{}", pio, env_flag_shell(&env), port_flag_shell(&root, "upload")),
-                    "check" => format!("{} check{}", pio, env_flag_shell(&env)),
-                    "clean" => format!("{} run{} -t clean", pio, env_flag_shell(&env)),
-                    "test" => format!("{} test{}", pio, env_flag_shell(&env)),
-                    "upload-monitor" => format!("{} run{} -t upload{} && {} device monitor{}{}", pio, env_flag_shell(&env), port_flag_shell(&root, "upload"), pio, env_flag_shell(&env), port_flag_shell(&root, "monitor")),
-                    "upgrade-core" => format!("{} upgrade", pio),
+                let args: Vec<String> = match id {
+                    "build" => {
+                        let mut a = vec!["run".to_string()];
+                        a.extend(env_flag(&env));
+                        a
+                    }
+                    "upload" | "upload-monitor" => {
+                        let mut a = vec!["run".to_string()];
+                        a.extend(env_flag(&env));
+                        a.extend(["-t".to_string(), "upload".to_string()]);
+                        a.extend(port_flag_args(&root, "upload"));
+                        a
+                    }
+                    "check" => {
+                        let mut a = vec!["check".to_string()];
+                        a.extend(env_flag(&env));
+                        a
+                    }
+                    "clean" => {
+                        let mut a = vec!["run".to_string()];
+                        a.extend(env_flag(&env));
+                        a.extend(["-t".to_string(), "clean".to_string()]);
+                        a
+                    }
+                    "test" => {
+                        let mut a = vec!["test".to_string()];
+                        a.extend(env_flag(&env));
+                        a
+                    }
+                    "upgrade-core" => vec!["upgrade".to_string()],
                     "run-command" => {
                         let line = match host::input("pio command (without 'pio')", None)? {
                             Some(l) => l,
                             None => return Ok(None),
                         };
-                        let parts = line.trim();
+                        let parts = split_args(line.trim());
                         if parts.is_empty() {
                             return Ok(None);
                         }
-                        format!("{} {}", pio, parts)
+                        parts
                     }
                     _ => unreachable!(),
                 };
 
-                // Open (or focus) the shared shell terminal with pio on PATH, then send the command.
-                let sh = host::Command {
-                    program: "sh".to_string(),
-                    args: vec!["-c".to_string(), "export PATH=\"$HOME/.platformio/penv/bin:$PATH\"; exec sh -i".to_string()],
-                    env: Vec::new(),
-                };
-                host::open_terminal_session("pio", "PlatformIO", &sh)?;
-                host::write_terminal("pio", &format!("{}\n", shell_cmd))?;
+                if id == "upload-monitor" {
+                    // Wait for the upload to exit successfully, then open the monitor.
+                    let _ = host::subscribe(openidea_plugin::EventKind::TerminalExited);
+                }
+                let cmd = host::Command::new(PIO).args(args);
+                let title = tools::find(id).map(|t| format!("PlatformIO: {}", t.label)).unwrap_or_else(|| "PlatformIO".to_string());
+                host::open_terminal_session(id, &title, &cmd)?;
                 Ok(None)
             }
             "terminal" => {
-                let sh = host::Command {
-                    program: "sh".to_string(),
-                    args: vec!["-c".to_string(), "export PATH=\"$HOME/.platformio/penv/bin:$PATH\"; exec sh -i".to_string()],
-                    env: Vec::new(),
-                };
-                host::open_terminal_session("pio", "PlatformIO", &sh)?;
+                let sh = host::Command::new("sh").args([
+                    "-c",
+                    "export PATH=\"$HOME/.platformio/penv/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; exec sh -i",
+                ]);
+                host::open_terminal_session("pio", "PlatformIO: Terminal", &sh)?;
                 Ok(None)
             }
             "install-python" => {
@@ -610,7 +685,7 @@ impl Main {
                 Ok(None)
             }
             "core-version" => {
-                let out = project.run_process("python3", &pio_args(&["--version".to_string()]), None)?;
+                let out = project.run_process(PIO, &["--version".to_string()], None)?;
                 let msg = if out.stdout.trim().is_empty() {
                     out.stderr.clone()
                 } else {
@@ -653,31 +728,22 @@ impl Main {
 }
 
 
-/// Shell-fragment form of `env_flag`, for use in a reusable `sh` terminal.
-fn env_flag_shell(env: &str) -> String {
-    if env.is_empty() {
-        String::new()
-    } else {
-        format!(" -e {}", env)
-    }
-}
-
 fn stored_port(root: &str) -> Option<String> {
     host::storage::get(&format!("port:{}", root)).ok().flatten()
 }
 
-fn port_flag_shell(root: &str, kind: &str) -> String {
+fn port_flag_args(root: &str, kind: &str) -> Vec<String> {
     match stored_port(root) {
         Some(p) if !p.is_empty() => {
             if kind == "upload" {
-                format!(" --upload-port {}", p)
+                vec!["--upload-port".to_string(), p]
             } else if kind == "monitor" {
-                format!(" -p {}", p)
+                vec!["-p".to_string(), p]
             } else {
-                String::new()
+                Vec::new()
             }
         }
-        _ => String::new(),
+        _ => Vec::new(),
     }
 }
 
@@ -689,7 +755,7 @@ fn build_check(project: &openidea_plugin::host::Project, root: &str) {
         args.push(env.clone());
     }
     let _task = host::begin_task("Build & check", true);
-    let out = project.run_process("python3", &pio_args(&args), None);
+    let out = project.run_process(PIO, &args, None);
     match out {
         Ok(o) if o.status == Some(0) => {
             host::notify(NotificationLevel::Info, "PlatformIO", "Build succeeded — no missing headers.");
@@ -711,7 +777,7 @@ fn build_check(project: &openidea_plugin::host::Project, root: &str) {
 }
 
 fn set_port(project: &openidea_plugin::host::Project, root: &str) {
-    let out = match project.run_process("python3", &pio_args(&["device".to_string(), "list".to_string(), "--json-output".to_string()]), None) {
+    let out = match project.run_process(PIO, &["device".to_string(), "list".to_string(), "--json-output".to_string()], None) {
         Ok(o) if o.status == Some(0) => o.stdout,
         Ok(o) => {
             let msg = if o.stderr.trim().is_empty() { o.stdout } else { o.stderr };
@@ -792,7 +858,7 @@ fn detect_chip_type() -> Option<(String, String)> {
 /// Maps board id -> mcu using `pio boards` (no fs grant needed).
 fn boards_mcu_map(project: &openidea_plugin::host::Project) -> std::collections::BTreeMap<String, String> {
     let mut map = std::collections::BTreeMap::new();
-    let out = match project.run_process("python3", &pio_args(&["boards".to_string(), "--json-output".to_string()]), None) {
+    let out = match project.run_process(PIO, &["boards".to_string(), "--json-output".to_string()], None) {
         Ok(o) if o.status == Some(0) => o.stdout,
         _ => return map,
     };
@@ -813,11 +879,16 @@ fn board_info(platform: &str, board: &str) -> Option<boards::BoardInfo> {
 
 fn explain(err: Error) -> Error {
     let msg = err.to_string();
-    if msg.to_lowercase().contains("denied") {
-        if msg.contains("process:sh") {
-            "Shell is not approved. Open Settings › Plugins › PlatformIO and approve `process:sh` (it is on PATH).".into()
+    let lower = msg.to_lowercase();
+    if lower.contains("denied") || lower.contains("not found") {
+        if msg.contains("process:pio") || lower.contains("pio") {
+            "PlatformIO Core (pio) is not available. Open Settings › Plugins › PlatformIO, approve `process:pio`, and choose the pio executable if needed (for example /opt/homebrew/bin/pio).".into()
+        } else if msg.contains("process:sh") {
+            "Shell is not approved. `process:sh` is optional and only needed for Install Python 3, Terminal, and chip detection. Approve it in Settings › Plugins › PlatformIO if you want those.".into()
+        } else if msg.contains("process:python3") {
+            "Python 3 is not approved. `process:python3` is optional and only needed to install Core. Approve it in Settings › Plugins › PlatformIO if you want that.".into()
         } else {
-            "Python 3 is not approved. Open Settings › Plugins › PlatformIO and approve `process:python3` (it is on PATH).".into()
+            err
         }
     } else {
         err
@@ -828,17 +899,30 @@ fn explain(err: Error) -> Error {
 
 fn install_python(_ctx: &Invocation) {
     // Already available?
-    if let Ok(out) = openidea_plugin::host::run_process("sh", &["-c".to_string(), "command -v python3".to_string()], None) {
-        if out.status == Some(0) && !out.stdout.trim().is_empty() {
-            host::notify(NotificationLevel::Info, "PlatformIO", &format!("Python 3 already available: {}", out.stdout.trim()));
+    match openidea_plugin::host::run_process("sh", &["-c".to_string(), "command -v python3".to_string()], None) {
+        Ok(out) => {
+            if out.status == Some(0) && !out.stdout.trim().is_empty() {
+                host::notify(NotificationLevel::Info, "PlatformIO", &format!("Python 3 already available: {}", out.stdout.trim()));
+                return;
+            }
+        }
+        Err(e) => {
+            host::notify(
+                NotificationLevel::Error,
+                "PlatformIO",
+                &format!("Automatic Python install needs the optional `process:sh` permission. Approve it in Settings › Plugins › PlatformIO, then retry. ({e})"),
+            );
             return;
         }
     }
 
-    let os = openidea_plugin::host::run_process("sh", &["-c".to_string(), "uname -s".to_string()], None)
-        .ok()
-        .map(|o| o.stdout.trim().to_string())
-        .unwrap_or_default();
+    let os = match openidea_plugin::host::run_process("sh", &["-c".to_string(), "uname -s".to_string()], None) {
+        Ok(o) => o.stdout.trim().to_string(),
+        Err(e) => {
+            host::notify(NotificationLevel::Error, "PlatformIO", &e.to_string());
+            return;
+        }
+    };
 
     let pkg_cmd: Option<&str> = match os.as_str() {
         "Darwin" => {
@@ -921,39 +1005,44 @@ fn install_python(_ctx: &Invocation) {
 // ---------- install core ----------
 
 fn install_core(ctx: &Invocation, project: &openidea_plugin::host::Project, _root: &str) {
-    // Python 3 is required to run the installer and Core.
-    let python_ok = openidea_plugin::host::run_process("sh", &["-c".to_string(), "command -v python3".to_string()], None)
+    // Already installed? `process:pio` resolves the executable from PATH (so a
+    // Homebrew install is found automatically) or from the user's choice in
+    // Settings › Plugins.
+    match project.run_process(PIO, &["--version".to_string()], None) {
+        Ok(out) if out.status == Some(0) => {
+            let msg = if out.stdout.trim().is_empty() { out.stderr } else { out.stdout };
+            host::notify(NotificationLevel::Info, "PlatformIO", &format!("Core already installed: {}", msg.trim()));
+            return;
+        }
+        Ok(_) => {}
+        Err(_) => {
+            // If pio is not approved/available yet, check the official installer's
+            // standard location and point the user at the executable picker.
+            if host::fs::stat(INSTALLER_PIO).is_ok() {
+                host::notify(
+                    NotificationLevel::Info,
+                    "PlatformIO",
+                    &format!(
+                        "Core is already installed at {INSTALLER_PIO}. In Settings › Plugins › PlatformIO, choose that executable for `process:pio`."
+                    ),
+                );
+                return;
+            }
+        }
+    }
+
+    // Python 3 is required to run the installer.
+    let python_ok = openidea_plugin::host::run_process("python3", &["--version".to_string()], None)
         .ok()
-        .map(|o| o.status == Some(0) && !o.stdout.trim().is_empty())
+        .map(|o| o.status == Some(0))
         .unwrap_or(false);
     if !python_ok {
         host::notify(
             NotificationLevel::Error,
             "PlatformIO",
-            "Python 3 is required. Run 'Install Python 3' first, then retry.",
+            "Python 3 is required to install Core. Run 'Install Python 3' first (or approve `process:python3`), then retry.",
         );
         return;
-    }
-
-    // Already installed?
-    let installed_path = "~/.platformio/penv/bin/pio";
-    if host::fs::stat(installed_path).is_ok() {
-        // Try to report the version if the grant allows it.
-        match project.run_process("python3", &pio_args(&["--version".to_string()]), None) {
-            Ok(out) if out.status == Some(0) => {
-                let msg = if out.stdout.trim().is_empty() { out.stderr } else { out.stdout };
-                host::notify(NotificationLevel::Info, "PlatformIO", &format!("Core already installed: {}", msg.trim()));
-                return;
-            }
-            _ => {
-                host::notify(
-                    NotificationLevel::Info,
-                    "PlatformIO",
-                    "Core is already installed at ~/.platformio/penv/bin/pio. Grant process:python3 to that path to use it.",
-                );
-                return;
-            }
-        }
     }
 
     let confirmed = host::confirm(
@@ -982,7 +1071,7 @@ fn install_core(ctx: &Invocation, project: &openidea_plugin::host::Project, _roo
             host::notify(
                 NotificationLevel::Info,
                 "PlatformIO",
-                "Installation started in a terminal. When it finishes, grant process:python3 to ~/.platformio/penv/bin/pio in Settings › Plugins.",
+                "Installation started in a terminal. When it finishes, run Show Core Version to verify it.",
             );
         }
         Err(e) => {
@@ -999,7 +1088,7 @@ fn open_board_browser(_ctx: &Invocation, _project: &openidea_plugin::host::Proje
 
 fn add_board_dialog(_ctx: &Invocation, project: &openidea_plugin::host::Project, root: &str) {
     let _ = root;
-    let boards_json = match project.run_process("python3", &pio_args(&["boards".to_string(), "--json-output".to_string()]), None) {
+    let boards_json = match project.run_process(PIO, &["boards".to_string(), "--json-output".to_string()], None) {
         Ok(out) if out.status == Some(0) => out.stdout,
         Ok(out) => {
             let msg = if out.stderr.trim().is_empty() { out.stdout } else { out.stderr };
@@ -1039,7 +1128,7 @@ fn add_board_dialog(_ctx: &Invocation, project: &openidea_plugin::host::Project,
         board_id.clone(),
         "--no-install-dependencies".to_string(),
     ];
-    match project.run_process("python3", &pio_args(&args), None) {
+    match project.run_process(PIO, &args, None) {
         Ok(out) if out.status == Some(0) => {
             host::notify(NotificationLevel::Info, "PlatformIO", &format!("Added environment for board `{}`.", board_id));
             host::refresh_view(VIEW);
@@ -1061,7 +1150,7 @@ fn add_board_dialog(_ctx: &Invocation, project: &openidea_plugin::host::Project,
 fn write_clangd_config(project: &openidea_plugin::host::Project) {
     // Derive the toolchain include dirs from PlatformIO's core dir so clangd
     // (which uses a host target) can find newlib headers such as sys/reent.h.
-    let core_dir = match project.run_process("python3", &pio_args(&["system".to_string(), "info".to_string(), "--json-output".to_string()]), None) {
+    let core_dir = match project.run_process(PIO, &["system".to_string(), "info".to_string(), "--json-output".to_string()], None) {
         Ok(o) if o.status == Some(0) => {
             let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap_or_default();
             v.get("core_dir")
@@ -1072,16 +1161,7 @@ fn write_clangd_config(project: &openidea_plugin::host::Project) {
         }
         _ => "~/.platformio".to_string(),
     };
-    // ~ won't expand inside .clangd, so resolve to an absolute home path.
-    let core_dir = if core_dir.starts_with('~') {
-        // Fall back: ask the shell to expand.
-        host::run_process("sh", &["-c".to_string(), format!("echo {}", core_dir)], None)
-            .ok()
-            .map(|o| o.stdout.trim().to_string())
-            .unwrap_or(core_dir)
-    } else {
-        core_dir
-    };
+    // pio reports core_dir as an absolute path; keep the value as returned.
 
     let mut add: Vec<String> = Vec::new();
     // Make project-local headers (including ../hal.h style includes) resolvable.
@@ -1287,7 +1367,7 @@ fn update_code_index(project: &openidea_plugin::host::Project, root: &str) {
     }
     cargs.push("-t".to_string());
     cargs.push("compiledb".to_string());
-    let out = project.run_process("python3", &pio_args(&cargs), None);
+    let out = project.run_process(PIO, &cargs, None);
     match out {
         Ok(o) if o.status == Some(0) => {
             write_clangd_config(project);
@@ -1377,8 +1457,8 @@ fn open_lib_browser(_ctx: &Invocation, project: &openidea_plugin::host::Project,
     let _ = host::storage::set(&format!("lib-query:{}", root), "");
     // Populate with the default library list.
     let out = project.run_process(
-        "python3",
-        &pio_args(&["lib".to_string(), "search".to_string(), "--json-output".to_string()]),
+        PIO,
+        &["lib".to_string(), "search".to_string(), "--json-output".to_string()],
         None,
     );
     let results = match out {
@@ -1403,7 +1483,7 @@ fn install_library_spec(project: &openidea_plugin::host::Project, root: &str, sp
         args.push("-e".to_string());
         args.push(env.clone());
     }
-    match project.run_process("python3", &pio_args(&args), None) {
+    match project.run_process(PIO, &args, None) {
         Ok(out) if out.status == Some(0) => {
             host::notify(NotificationLevel::Info, "PlatformIO", &format!("Installed library `{}`.", spec));
             update_code_index(project, root);
@@ -1434,7 +1514,7 @@ fn detect_board(_ctx: &Invocation, project: &openidea_plugin::host::Project, _ro
 
     // Core dir.
     let core_dir = {
-        let out = project.run_process("python3", &pio_args(&["system".to_string(), "info".to_string(), "--json-output".to_string()]), None);
+        let out = project.run_process(PIO, &["system".to_string(), "info".to_string(), "--json-output".to_string()], None);
         match out {
             Ok(o) if o.status == Some(0) => {
                 let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap_or_default();
@@ -1476,7 +1556,7 @@ fn detect_board(_ctx: &Invocation, project: &openidea_plugin::host::Project, _ro
     // Retry loop: monitor for a newly inserted board until one matches or the user cancels.
     loop {
         // Device list.
-        let devices = match project.run_process("python3", &pio_args(&["device".to_string(), "list".to_string(), "--json-output".to_string()]), None) {
+        let devices = match project.run_process(PIO, &["device".to_string(), "list".to_string(), "--json-output".to_string()], None) {
             Ok(out) if out.status == Some(0) => boards::parse_devices(&out.stdout),
             Ok(out) => {
                 let msg = if out.stderr.trim().is_empty() { out.stdout } else { out.stderr };
@@ -1616,7 +1696,7 @@ fn detect_board(_ctx: &Invocation, project: &openidea_plugin::host::Project, _ro
                 board_id.clone(),
                 "--no-install-dependencies".to_string(),
             ];
-            match project.run_process("python3", &pio_args(&args), None) {
+            match project.run_process(PIO, &args, None) {
                 Ok(out) if out.status == Some(0) => {
                     host::notify(
                         NotificationLevel::Info,
@@ -1667,7 +1747,7 @@ mod tests {
     #[test]
     fn lists_environments_tasks_boards_core() {
         let host = MockHost::install()
-            .with_capabilities(&["project.read", "process:python3", "fs.read:~/.platformio", "storage"]);
+            .with_capabilities(&["project.read", "process:pio", "fs.read:~/.platformio", "storage"]);
         host.set_project_root(Some("/project"));
         host.open_editor(
             "/project/platformio.ini",
@@ -1683,7 +1763,7 @@ mod tests {
     #[test]
     fn activating_an_environment_saves_it() {
         let host = MockHost::install()
-            .with_capabilities(&["project.read", "process:python3", "fs.read:~/.platformio", "storage"]);
+            .with_capabilities(&["project.read", "process:pio", "fs.read:~/.platformio", "storage"]);
         host.set_project_root(Some("/project"));
         host.open_editor("/project/platformio.ini", "ini", "[env:a]\n[env:b]\n", &[]);
         Main.handle("platformio", ViewEvent::Activate("env:b".into()), &host.invocation()).unwrap();
@@ -1693,7 +1773,7 @@ mod tests {
     #[test]
     fn says_when_platformio_ini_is_missing() {
         let host = MockHost::install()
-            .with_capabilities(&["project.read", "process:python3", "fs.read:~/.platformio", "storage"]);
+            .with_capabilities(&["project.read", "process:pio", "fs.read:~/.platformio", "storage"]);
         host.set_project_root(Some("/project"));
         let view = Main.render("platformio", None, &host.invocation()).unwrap();
         assert_eq!(view.status.as_deref(), Some("No platformio.ini at the project root"));
@@ -1702,10 +1782,10 @@ mod tests {
     #[test]
     fn core_version_runs_pio() {
         let host = MockHost::install()
-            .with_capabilities(&["project.read", "process:python3", "fs.read:~/.platformio", "storage"]);
+            .with_capabilities(&["project.read", "process:pio", "fs.read:~/.platformio", "storage"]);
         host.set_project_root(Some("/project"));
         host.open_editor("/project/platformio.ini", "ini", "[env:x]\n", &[]);
-        host.on_process("python3", |args, _| {
+        host.on_process("pio", |args, _| {
             if args.ends_with(&["--version".to_string()]) {
                 Ok(openidea_plugin::ProcessOutput { status: Some(0), stdout: "PlatformIO Core, version 6.2.0\n".into(), stderr: String::new() })
             } else {
@@ -1719,10 +1799,10 @@ mod tests {
     #[test]
     fn detect_board_adds_matching_environment() {
         let host = MockHost::install()
-            .with_capabilities(&["project.read", "process:python3", "fs.read:/Users/dbuelo/.platformio", "storage"]);
+            .with_capabilities(&["project.read", "process:pio", "fs.read:/Users/dbuelo/.platformio", "storage"]);
         host.set_project_root(Some("/project"));
         host.open_editor("/project/platformio.ini", "ini", "[env:x]\n", &[]);
-        host.on_process("python3", |args, _| {
+        host.on_process("pio", |args, _| {
             if args.ends_with(&["device".to_string(), "list".to_string(), "--json-output".to_string()]) {
                 Ok(openidea_plugin::ProcessOutput {
                     status: Some(0),
@@ -1759,12 +1839,80 @@ mod tests {
 
     #[test]
     fn denied_process_is_explained() {
-        let host = MockHost::install() // no process:python3 grant
+        let host = MockHost::install() // no process:pio grant
             .with_capabilities(&["project.read", "storage"]);
         host.set_project_root(Some("/project"));
         host.open_editor("/project/platformio.ini", "ini", "[env:x]\n", &[]);
         let err = Main.run_command("build", &host.invocation(), None).unwrap_err();
-        assert!(err.to_string().contains("process:sh") || err.to_string().contains("process:python3") || err.to_string().contains("not approved"));
+        let msg = err.to_string();
+        assert!(msg.contains("process:pio"), "{msg}");
+        assert!(msg.contains("/opt/homebrew/bin/pio"), "{msg}");
+    }
+
+    #[test]
+    fn build_uses_pio_without_sh_or_python() {
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "process:pio", "storage"]);
+        host.set_project_root(Some("/project"));
+        host.open_editor("/project/platformio.ini", "ini", "[env:x]\n", &[]);
+        Main.run_command("build", &host.invocation(), None).unwrap();
+        assert!(host.finish_terminal("build").is_some());
+    }
+
+    #[test]
+    fn upload_monitor_opens_monitor_after_successful_upload() {
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "process:pio", "storage"]);
+        host.set_project_root(Some("/project"));
+        host.open_editor("/project/platformio.ini", "ini", "[env:x]\n", &[]);
+        let mut plugin = Main;
+        plugin.run_command("upload-monitor", &host.invocation(), None).unwrap();
+        let event = host.finish_terminal("upload-monitor").unwrap();
+        plugin.handle_events(&[event], &host.invocation());
+        assert!(host.finish_terminal("monitor").is_some());
+    }
+
+    #[test]
+    fn split_args_respects_quotes() {
+        assert_eq!(
+            split_args("pkg install -l bblanchon/ArduinoJson"),
+            vec!["pkg", "install", "-l", "bblanchon/ArduinoJson"]
+        );
+        assert_eq!(
+            split_args(r#"run --build-flag="-DNAME=hello world""#),
+            vec!["run", "--build-flag=-DNAME=hello world"]
+        );
+        assert_eq!(split_args("   "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn install_core_reuses_existing_pio_without_python_or_sh() {
+        let host = MockHost::install()
+            .with_capabilities(&["project.read", "process:pio", "storage"]);
+        host.set_project_root(Some("/project"));
+        host.open_editor("/project/platformio.ini", "ini", "[env:x]\n", &[]);
+        host.on_process("pio", |args, _| {
+            if args.ends_with(&["--version".to_string()]) {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "PlatformIO Core, version 6.2.0\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        });
+        Main.run_command("install-core", &host.invocation(), None).unwrap();
+        let bodies: Vec<_> = host.notifications().iter().map(|n| n.body.clone()).collect();
+        assert!(
+            bodies.iter().any(|b| b.contains("Core already installed") && b.contains("6.2.0")),
+            "{:?}",
+            bodies
+        );
     }
 }
 

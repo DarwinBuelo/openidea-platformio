@@ -59,7 +59,7 @@ pub const GROUPS: &[Group] = &[
         label: "Core",
         tools: &[
             Tool { id: "install-python", label: "Install Python 3", detail: "installs python3 if it is missing", icon: "run-anything" },
-            Tool { id: "install-core", label: "Install PlatformIO Core", detail: "downloads and runs get-platformio.py", icon: "build-offline" },
+            Tool { id: "install-core", label: "Install PlatformIO Core", detail: "detects existing pio or runs get-platformio.py", icon: "build-offline" },
             Tool { id: "core-version", label: "Show Core Version", detail: "pio --version", icon: "test-pending" },
             Tool { id: "upgrade-core", label: "Upgrade Core", detail: "pio upgrade", icon: "build-rebuild" },
             Tool { id: "run-command", label: "Run Command…", detail: "any pio command", icon: "toolwindow-run" },
