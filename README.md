@@ -6,6 +6,7 @@ An OpenIDEA plugin that brings [PlatformIO Core](https://platformio.org) into th
 
 ### Core setup
 - **Install Python 3** — Homebrew on macOS, apt/dnf/pacman on Linux.
+- **Detect existing Core** — finds `pio` on `PATH` (including Homebrew installs such as `/opt/homebrew/bin/pio`), in PlatformIO's own `~/.platformio/penv/bin/pio`, or in common Homebrew/local locations.
 - **Install PlatformIO Core** — downloads the official installer into `~/.platformio`; reuses an existing install if present.
 - **Show / Upgrade Core Version** — runs `pio --version` / `pio upgrade`.
 - Runs Core through the system `python3` (on `PATH`), so only the `process:python3` and `process:sh` grants are needed — no path prompt.
@@ -35,7 +36,7 @@ An OpenIDEA plugin that brings [PlatformIO Core](https://platformio.org) into th
 
 - OpenIDEA `^1.4`
 - Python 3 (installable from the plugin if missing)
-- PlatformIO Core (installable from the plugin into `~/.platformio`)
+- PlatformIO Core — an existing install (Homebrew, PATH, or `~/.platformio/penv/bin/pio`) is detected automatically; otherwise it can be installed from the plugin into `~/.platformio`
 
 ## Installation
 
@@ -52,7 +53,7 @@ openidea-plugin link             # load this folder in the IDE (Settings › Plu
 ## First run
 
 1. If Python 3 is missing, run **PlatformIO: Install Python 3** first (Homebrew on macOS, apt/dnf/pacman on Linux).
-2. Run **PlatformIO: Install PlatformIO Core**, which downloads the official installer into `~/.platformio`.
+2. If PlatformIO Core is already installed (for example with `brew install platformio`), the plugin detects it automatically from `PATH`, Homebrew's bin directories, or `~/.platformio/penv/bin/pio`. Otherwise run **PlatformIO: Install PlatformIO Core**, which downloads the official installer into `~/.platformio`.
 3. Approve `process:python3` (and `process:sh`) in Settings › Plugins if prompted.
 
 The plugin runs Core through the system `python3` (on `PATH`), so only those two grants are needed.
@@ -73,8 +74,8 @@ The plugin requests these capabilities (approved on install):
 |---|---|
 | `project.read` / `project.write` | Read/write project files (`platformio.ini`, index files) |
 | `process:python3` | Run Core through the system Python |
-| `process:sh` | Shell helpers (port detection, install) |
-| `fs.read:~/.platformio` | Detect an existing Core install |
+| `process:sh` | Shell helpers (detect `pio`/Homebrew, port detection, install) |
+| `fs.read:~/.platformio` | Read Core's packages/boards and detect a venv install |
 | `storage` | Persist active env, port, command history per project |
 
 ## Development

@@ -10,15 +10,113 @@ use openidea_plugin::{Error, Invocation, NotificationLevel, PickItem, Plugin, ho
 
 const VIEW: &str = "platformio";
 
-/// Runs the plugin's own installed PlatformIO Core (in ~/.platformio) through
-/// the system python3, which is on PATH and needs no path prompt. The grant is
-/// on python3 only; Core itself is invoked by absolute path inside the shim.
-const PIO_SHIM: &str = "import os,sys\npio=os.path.expanduser('~/.platformio/penv/bin/pio')\nos.execv(pio,[pio]+sys.argv[1:])";
+/// Prints the first usable `pio` executable and exits 0, or exits 1 if none is
+/// found. PATH wins (Homebrew, pipx, asdf, ...), then PlatformIO's own venv and
+/// common Homebrew/local install locations.
+const PIO_DETECT_SH: &str = r#"if command -v pio >/dev/null 2>&1; then
+  command -v pio
+  exit 0
+fi
+for p in "$HOME/.platformio/penv/bin/pio" "$HOME/.platformio/penv/Scripts/pio.exe" /opt/homebrew/bin/pio /usr/local/bin/pio /home/linuxbrew/.linuxbrew/bin/pio "$HOME/.local/bin/pio"; do
+  if [ -x "$p" ]; then
+    printf '%s\n' "$p"
+    exit 0
+  fi
+done
+if command -v brew >/dev/null 2>&1; then
+  prefix=$(brew --prefix platformio 2>/dev/null)
+  if [ -n "$prefix" ] && [ -x "$prefix/bin/pio" ]; then
+    printf '%s\n' "$prefix/bin/pio"
+    exit 0
+  fi
+fi
+exit 1"#;
 
-fn pio_args(args: &[String]) -> Vec<String> {
-    let mut v = vec!["-c".to_string(), PIO_SHIM.to_string()];
+/// Runs the detected PlatformIO Core through the system python3, which is on
+/// PATH and needs no path prompt. The grant is on python3 only; Core itself is
+/// invoked by absolute path inside the shim.
+const PIO_SHIM: &str = "import os,sys\npio=os.path.expandvars(os.path.expanduser(sys.argv[1]))\nos.execv(pio,[pio]+sys.argv[2:])";
+
+/// Where PlatformIO's official installer puts Core. Used only as a fallback
+/// when detection cannot run or finds nothing.
+const FALLBACK_PIO: &str = "~/.platformio/penv/bin/pio";
+
+/// Finds an existing `pio` (on PATH, in Homebrew, or in PlatformIO's venv).
+fn detect_pio() -> Option<String> {
+    let out = host::run_process(
+        "sh",
+        &["-c".to_string(), PIO_DETECT_SH.to_string()],
+        None,
+    )
+    .ok()?;
+    if out.status != Some(0) {
+        return None;
+    }
+    out.stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+/// The executable to drive: a detected install if there is one, otherwise the
+/// standard installer path (which then fails with the usual install guidance).
+fn resolve_pio() -> String {
+    detect_pio().unwrap_or_else(|| FALLBACK_PIO.to_string())
+}
+
+fn pio_args_for(pio: &str, args: &[String]) -> Vec<String> {
+    let mut v = vec![
+        "-c".to_string(),
+        PIO_SHIM.to_string(),
+        pio.to_string(),
+    ];
     v.extend(args.iter().cloned());
     v
+}
+
+fn pio_args(args: &[String]) -> Vec<String> {
+    pio_args_for(&resolve_pio(), args)
+}
+
+/// Quotes a path for a POSIX shell command when needed. Simple paths
+/// (including `~/...`) stay unquoted so tilde expansion still works.
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-~+:@%".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn escape_double_quoted(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The interactive shell used by PlatformIO terminals, with the detected pio's
+/// directory and PlatformIO's venv on PATH.
+fn terminal_shell(pio: &str) -> String {
+    let dir = pio
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("$HOME/.platformio/penv/bin");
+    let dir = match dir.strip_prefix('~') {
+        Some(rest) => format!("$HOME{}", escape_double_quoted(rest)),
+        None => escape_double_quoted(dir),
+    };
+    format!(
+        "export PATH=\"{dir}:$HOME/.platformio/penv/bin:$PATH\"; exec sh -i"
+    )
 }
 
 #[derive(Default)]
@@ -559,7 +657,8 @@ impl Main {
 
                 // Everything else runs in one reusable shell terminal, so the tab
                 // stays open after the command finishes and is reused next time.
-                let pio = "~/.platformio/penv/bin/pio";
+                let pio_path = resolve_pio();
+                let pio = shell_quote(&pio_path);
                 let shell_cmd = match id {
                     "build" => format!("{} run{}", pio, env_flag_shell(&env)),
                     "upload" => format!("{} run{} -t upload{}", pio, env_flag_shell(&env), port_flag_shell(&root, "upload")),
@@ -585,7 +684,7 @@ impl Main {
                 // Open (or focus) the shared shell terminal with pio on PATH, then send the command.
                 let sh = host::Command {
                     program: "sh".to_string(),
-                    args: vec!["-c".to_string(), "export PATH=\"$HOME/.platformio/penv/bin:$PATH\"; exec sh -i".to_string()],
+                    args: vec!["-c".to_string(), terminal_shell(&pio_path)],
                     env: Vec::new(),
                 };
                 host::open_terminal_session("pio", "PlatformIO", &sh)?;
@@ -593,9 +692,10 @@ impl Main {
                 Ok(None)
             }
             "terminal" => {
+                let pio_path = resolve_pio();
                 let sh = host::Command {
                     program: "sh".to_string(),
-                    args: vec!["-c".to_string(), "export PATH=\"$HOME/.platformio/penv/bin:$PATH\"; exec sh -i".to_string()],
+                    args: vec!["-c".to_string(), terminal_shell(&pio_path)],
                     env: Vec::new(),
                 };
                 host::open_terminal_session("pio", "PlatformIO", &sh)?;
@@ -935,21 +1035,30 @@ fn install_core(ctx: &Invocation, project: &openidea_plugin::host::Project, _roo
         return;
     }
 
-    // Already installed?
-    let installed_path = "~/.platformio/penv/bin/pio";
-    if host::fs::stat(installed_path).is_ok() {
+    // Already installed? Look on PATH / Homebrew / PlatformIO's venv, and keep
+    // the old fs check as a fallback if detection could not run.
+    let detected = detect_pio().or_else(|| {
+        host::fs::stat(FALLBACK_PIO)
+            .ok()
+            .map(|_| FALLBACK_PIO.to_string())
+    });
+    if let Some(pio) = detected {
         // Try to report the version if the grant allows it.
-        match project.run_process("python3", &pio_args(&["--version".to_string()]), None) {
+        match project.run_process("python3", &pio_args_for(&pio, &["--version".to_string()]), None) {
             Ok(out) if out.status == Some(0) => {
                 let msg = if out.stdout.trim().is_empty() { out.stderr } else { out.stdout };
-                host::notify(NotificationLevel::Info, "PlatformIO", &format!("Core already installed: {}", msg.trim()));
+                host::notify(
+                    NotificationLevel::Info,
+                    "PlatformIO",
+                    &format!("Core already installed at {}: {}", pio, msg.trim()),
+                );
                 return;
             }
             _ => {
                 host::notify(
                     NotificationLevel::Info,
                     "PlatformIO",
-                    "Core is already installed at ~/.platformio/penv/bin/pio. Grant process:python3 to that path to use it.",
+                    &format!("Core is already installed at {}. Run Show Core Version to verify it.", pio),
                 );
                 return;
             }
@@ -982,7 +1091,7 @@ fn install_core(ctx: &Invocation, project: &openidea_plugin::host::Project, _roo
             host::notify(
                 NotificationLevel::Info,
                 "PlatformIO",
-                "Installation started in a terminal. When it finishes, grant process:python3 to ~/.platformio/penv/bin/pio in Settings › Plugins.",
+                "Installation started in a terminal. When it finishes, run Show Core Version to verify it.",
             );
         }
         Err(e) => {
@@ -1765,6 +1874,113 @@ mod tests {
         host.open_editor("/project/platformio.ini", "ini", "[env:x]\n", &[]);
         let err = Main.run_command("build", &host.invocation(), None).unwrap_err();
         assert!(err.to_string().contains("process:sh") || err.to_string().contains("process:python3") || err.to_string().contains("not approved"));
+    }
+
+    #[test]
+    fn detects_existing_homebrew_pio() {
+        let host = MockHost::install()
+            .with_capabilities(&["process:sh", "process:python3", "project.read", "storage"]);
+        host.on_process("sh", |args, _| {
+            if args.iter().any(|a| a.contains("command -v pio")) {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "/opt/homebrew/bin/pio\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        });
+        assert_eq!(detect_pio().as_deref(), Some("/opt/homebrew/bin/pio"));
+        assert_eq!(resolve_pio(), "/opt/homebrew/bin/pio");
+        let args = pio_args(&["--version".to_string()]);
+        assert_eq!(args[2], "/opt/homebrew/bin/pio");
+        assert_eq!(args[3], "--version");
+    }
+
+    #[test]
+    fn falls_back_when_no_pio_is_found() {
+        let host = MockHost::install().with_capabilities(&["process:sh"]);
+        host.on_process("sh", |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(1),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+        assert_eq!(detect_pio(), None);
+        assert_eq!(resolve_pio(), FALLBACK_PIO);
+    }
+
+    #[test]
+    fn terminal_shell_puts_detected_pio_on_path() {
+        let homebrew = terminal_shell("/opt/homebrew/bin/pio");
+        assert!(homebrew.contains("/opt/homebrew/bin:"), "{homebrew}");
+        assert!(homebrew.contains("exec sh -i"), "{homebrew}");
+        let venv = terminal_shell("~/.platformio/penv/bin/pio");
+        assert!(venv.contains("$HOME/.platformio/penv/bin"), "{venv}");
+    }
+
+    #[test]
+    fn shell_quote_handles_spaces() {
+        assert_eq!(shell_quote("/opt/homebrew/bin/pio"), "/opt/homebrew/bin/pio");
+        assert_eq!(shell_quote("~/.platformio/penv/bin/pio"), "~/.platformio/penv/bin/pio");
+        assert_eq!(shell_quote("/tmp/my pio/pio"), "'/tmp/my pio/pio'");
+    }
+
+    #[test]
+    fn install_core_reuses_existing_homebrew_pio() {
+        let host = MockHost::install()
+            .with_capabilities(&["process:sh", "process:python3", "project.read", "storage"]);
+        host.set_project_root(Some("/project"));
+        host.open_editor("/project/platformio.ini", "ini", "[env:x]\n", &[]);
+        host.on_process("sh", |args, _| {
+            if args.iter().any(|a| a.contains("command -v python3")) {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "/usr/bin/python3\n".into(),
+                    stderr: String::new(),
+                })
+            } else if args.iter().any(|a| a.contains("command -v pio")) {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "/opt/homebrew/bin/pio\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        });
+        host.on_process("python3", |args, _| {
+            if args.ends_with(&["--version".to_string()]) {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: "PlatformIO Core, version 6.2.0\n".into(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(openidea_plugin::ProcessOutput {
+                    status: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        });
+        Main.run_command("install-core", &host.invocation(), None).unwrap();
+        let bodies: Vec<_> = host.notifications().iter().map(|n| n.body.clone()).collect();
+        assert!(
+            bodies.iter().any(|b| b.contains("Core already installed at /opt/homebrew/bin/pio")),
+            "{:?}",
+            bodies
+        );
     }
 }
 
